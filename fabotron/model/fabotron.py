@@ -1,18 +1,23 @@
-"""Fabotron：输入两张表，输出下一帧的离散分布。
+"""Fabotron：输入两张表，输出下一帧的分布（按过线流量建模，全厂 lot 守恒）。
 
     工步表 ─► 格子 embedding（按组内比例加权求和）─┐
-    组特征 ─► Linear ─────────────────────────────┼─► + 组 embedding ─► S-T-S 主干 ─► h（最后一帧）
+    组特征 ─► Linear ─────────────────────────────┼─► + 组 embedding ─► S-T-S 主干 ─► h（最后一帧，每组）
                                                    │
     h ─► C 头（空闲 / 停机台数的 Δ，整数分类；按变化幅度分档，每档一个头）
-         两列并行、互不为条件（真实 Δ 相关只有 −0.1~−0.2）；忙 = 总 − 空闲 − 停机。
-         抽样后若空闲 + 停机 > 总台数，把空闲截到 总 − 停机
-      ─► + C 条件 ─► W 头（ΔW 区间）
-      ─► + W 区间 embedding ─► Q 头（ΔQ 区间）
-      ─► + Q 区间 embedding ─► 组内比例（h·格子向量，组内 softmax）
+         两列并行、互不为条件；忙 = 总 − 空闲 − 停机。抽样后若空闲 + 停机 > 总台数，把空闲截到 总 − 停机
+      ─► + C 条件 ─► 工步表示 z_s = h[所属组] + 工步 embedding + Linear(本步、上一步的阶段 lot 数)
+      ─► 流量头：每道工步"想走的数"F̃_s、每个产品的投料（0..127 类，127 = "≥127"）
+         出流_s = min(F̃_s, 原有_s + 入流_s)（约束：出去的不多于原有的 + 刚进来的）
+         下一帧工步 lot 数 = 原有 + 入流 − 出流
+      ─► 阶段头：每道工步下一帧 lot 在各阶段（Ready/Transport/Setup/Processing）的比例
 
-训练时用真实值做条件（teacher forcing），四个头一次并行算完；``sample`` 逐个抽样。
+可选（消融）：decoder = sts（默认）/ step（工步块替换最后的 S）/ sts+step；head_type = mlp / linear（流量头、阶段头）；
+input_flows：工步表示里加上一段 6h 的入流 / 出流。工步块见 step_decoder_block.py。
 
-C 头的分档由训练集决定，所以先 ``TargetCoder.calibrate``，再用它构造模型：
+W、Q 由工步表算出（W = 组内各工步 lot 数之和，Q = Ready 阶段之和），不再单独预测。
+训练时用真实值做条件（teacher forcing）；``sample`` 逐个抽样，得到整数的下一帧工步表。
+
+C 头的分档、流量先验由训练集决定，所以先 ``TargetCoder.calibrate``，再用它构造模型：
 
     coder = TargetCoder(TokenLayout(schema)); coder.calibrate(train_set)
     model = Fabotron(schema, coder, ...); model.init_from_coder()
@@ -21,48 +26,86 @@ C 头的分档由训练集决定，所以先 ``TargetCoder.calibrate``，再用�
 import torch
 from torch import nn
 
-from fabotron.layout import C_HIST, C_TARGETS, TargetCoder, TokenLayout
+from fabotron.layout import C_HIST, C_TARGETS, FLOW_CLASSES, TargetCoder, TokenLayout
 from fabotron.model.spatial_transformer_block import SpatialTransformerBlock
+from fabotron.model.step_decoder_block import StepDecoderBlock
 from fabotron.model.temporal_transformer_block import TemporalTransformerBlock
 
 MASKED = -1e9
+# T 之后的结构：sts = 组级 S（原来的）；step = 工步块替换最后的 S；sts+step = 组级 S 之后再接工步块
+DECODERS = ("sts", "step", "sts+step")
+HEADS = ("mlp", "linear")
 
 
-def head(d_model, out_dim):
+def head(d_model, out_dim, kind="mlp"):
+    """mlp：LayerNorm → Linear → GELU → Linear；linear：LayerNorm → Linear。最后一层总是 Linear（初始化时置零）。"""
+    if kind == "linear":
+        return nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, out_dim))
     return nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, out_dim))
 
 
+def draw(logits, generator=None):
+    """按 logits 的最后一维抽一个类别。"""
+    probs = logits.softmax(-1)
+    flat = torch.multinomial(probs.reshape(-1, probs.shape[-1]), 1, generator=generator)
+    return flat.reshape(probs.shape[:-1])
+
+
+def split_counts(total, probs, generator=None):
+    """total [...] 个 lot 按 probs [..., K] 分到 K 格（多项分布，逐格二项抽样），返回整数个数（float）。"""
+    parts, remaining, rest = [], total.float().clone(), torch.ones_like(total, dtype=torch.float)
+    for k in range(probs.shape[-1] - 1):
+        p = (probs[..., k] / rest.clamp(min=1e-12)).clamp(0.0, 1.0)
+        n = torch.binomial(remaining, p, generator=generator)
+        parts.append(n)
+        remaining = remaining - n
+        rest = rest - probs[..., k]
+    parts.append(remaining)
+    return torch.stack(parts, -1)
+
+
 class Fabotron(nn.Module):
-    def __init__(self, schema, coder, d_model=64, ff_mult=4, dropout=0.1, route_bias=None, c_hidden=None):
+    def __init__(self, schema, coder, d_model=64, ff_mult=4, dropout=0.1, route_bias=None, c_hidden=None, use_mb=False,
+                 decoder="sts", head_type="mlp", input_flows=False):
         super().__init__()
         if not bool(coder.calibrated):
             raise ValueError("calibrate the TargetCoder before building the model (C tiers come from data)")
+        if decoder not in DECODERS or head_type not in HEADS:
+            raise ValueError(f"decoder must be one of {DECODERS}, head_type one of {HEADS}")
         self.coder, self.layout = coder, coder.layout
         layout = self.layout
+        self.use_mb, self.decoder, self.head_type, self.input_flows = use_mb, decoder, head_type, input_flows
 
         # ---- 输入编码 ----
         # 每个格子一个向量，按格子数分档存放：每档 [本档组数, 本档宽度, d]（见 TokenLayout.cell_buckets），
-        # 直接作参数用、不按下标取，反向传播快（补位格的输入比例恒为 0、输出被 mask，梯度恒为 0）
-        def cell_params(*tail, scale):
-            return nn.ParameterList(nn.Parameter(torch.randn(size, width, *tail) * scale)
-                                    for size, width in layout.cell_buckets)
-        self.cell_in = cell_params(d_model, scale=0.02)
-        # 组特征：W/100、Q/100、log1p(W)、log1p(Q) + 组表（去掉恒为 1 的 total_tools）
-        self.feature_proj = nn.Linear(4 + layout.features - 1, d_model)
+        # 直接作参数用、不按下标取，反向传播快（补位格的输入比例恒为 0，梯度恒为 0）
+        self.cell_in = nn.ParameterList(nn.Parameter(torch.randn(size, width, d_model) * 0.02)
+                                        for size, width in layout.cell_buckets)
+        # 组特征：W/100、Q/100、log1p(W)、log1p(Q) + 组表（去掉恒为 1 的 total_tools）。
+        # M/B（此刻因 PM / 故障停机的比例档位）与 C 的停机台数基本重复，默认不读（use_mb=True 时读）
+        drop = {layout.total_tools_column}
+        if not use_mb:
+            for block in ("M", "B"):
+                start, stop = schema["group_features"]["slices"][block]
+                drop.update(range(start, stop))
+        keep = [i for i in range(layout.features) if i not in drop]
+        self.feature_proj = nn.Linear(4 + len(keep), d_model)
         self.group_embedding = nn.Parameter(torch.zeros(layout.groups, d_model))
-        keep = [i for i in range(layout.features) if i != layout.total_tools_column]
         self.register_buffer("feature_keep", torch.tensor(keep), persistent=False)
 
-        # ---- 主干（与之前相同）----
+        # ---- 主干 ----
         self.spatial_before = SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
         self.temporal = TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
-        self.spatial_after = SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
+        self.spatial_after = (SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
+                              if decoder in ("sts", "sts+step") else None)
+        self.step_decoder = (StepDecoderBlock(layout, d_model, ff_mult=ff_mult, dropout=dropout)
+                             if decoder in ("step", "sts+step") else None)
         self.register_buffer("route_bias", None if route_bias is None else route_bias.detach().clone())
 
-        # ---- 输出头：C -> W -> Q -> 组内比例 ----
-        # C：每个 (列, 档) 一个头，只算属于这一档的组。
+        # ---- C 头 ----
+        # 每个 (列, 档) 一个头，只算属于这一档的组。
         # 各头结构相同（LayerNorm → Linear → GELU → Linear），参数叠成 [档数, ...] 一次算完：
-        # 每档的组补到最多组数、类别补到最多类别数（补位的结果切掉不用），省掉 19 次逐个调用
+        # 每档的组补到最多组数、类别补到最多类别数（补位的结果切掉不用）
         tiers = coder.tiers()
         self.c_tiers = [(column, tier) for column, tier, _ in tiers]
         for k, (_, _, groups) in enumerate(tiers):
@@ -86,14 +129,18 @@ class Fabotron(nn.Module):
         self.c_weight2 = nn.Parameter(torch.empty(n_tiers, c_hidden, max_classes).uniform_(-c_hidden ** -0.5, c_hidden ** -0.5))
         self.c_bias2 = nn.Parameter(torch.empty(n_tiers, 1, max_classes).uniform_(-c_hidden ** -0.5, c_hidden ** -0.5))
         self.c_condition = nn.Linear(len(C_TARGETS), d_model)
-        self.w_head = head(d_model, self.coder.bins)
-        self.w_embedding = nn.Embedding(self.coder.bins, d_model)
-        self.q_head = head(d_model, self.coder.bins)
-        self.q_embedding = nn.Embedding(self.coder.bins, d_model)
-        self.comp_proj = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model))
-        self.cell_out = cell_params(d_model, scale=0.02)
-        self.cell_bias = cell_params(scale=0.0)
-        # 照抄上一帧比例的强度；初值 1 = 一开始就接近"抄上一个"
+
+        # ---- 工步表示、流量头、阶段头 ----
+        stages, products = layout.stages, len(layout.segments)
+        self.step_embedding = nn.Parameter(torch.randn(layout.steps, d_model) * 0.02)
+        # 本步、上一步各阶段的 log1p(lot 数)；input_flows 时再加上一段（倒数第二帧 -> 最后一帧）的 log1p(入流, 出流)
+        self.step_proj = nn.Linear(2 * stages + (2 if input_flows else 0), d_model)
+        self.release_embedding = nn.Parameter(torch.randn(products, d_model) * 0.02)
+        self.flow_head = head(d_model, FLOW_CLASSES, head_type)
+        self.flow_bias = nn.Parameter(torch.zeros(layout.steps + products, FLOW_CLASSES))   # 每个边界自己的偏置
+        self.stage_condition = nn.Linear(4, d_model)                             # log1p(入流, 出流, 原有, 下一帧)
+        self.stage_head = head(d_model, stages, head_type)
+        # 照抄上一帧阶段比例的强度；初值 1 = 一开始就接近"抄上一个"
         self.persistence_weight = nn.Parameter(torch.ones(()))
 
     # ---------- 初始化：先验分布 ----------
@@ -106,14 +153,14 @@ class Fabotron(nn.Module):
         self.c_bias2.zero_()
         for k, (column, tier) in enumerate(self.c_tiers):
             self.c_bias2[k, 0, :2 * tier + 1] = self.coder.c_prior[column, C_HIST - tier:C_HIST + tier + 1].log_softmax(-1)
-        pairs = [(self.w_head, self.coder.bin_prior[0]), (self.q_head, self.coder.bin_prior[1])]
-        for module, prior in pairs:
+        for module in (self.flow_head, self.stage_head):
             nn.init.zeros_(module[-1].weight)
-            module[-1].bias.copy_(prior)
+            nn.init.zeros_(module[-1].bias)
+        self.flow_bias.copy_(self.coder.flow_prior)
 
     # ---------- 编码 ----------
     def encode(self, x_counts, x_features):
-        """x_counts [B,T,S,K] int、x_features [B,T,G,F] -> 最后一帧每组隐向量 [B,G,d]。"""
+        """x_counts [B,T,S,K]、x_features [B,T,G,F] -> 最后一帧每组隐向量 [B,G,d]。"""
         layout = self.layout
         wip, queue = layout.totals(x_counts)                                     # [B,T,G]
         parts = []
@@ -127,18 +174,20 @@ class Fabotron(nn.Module):
         hidden = self.feature_proj(features) + composition + self.group_embedding
         hidden, _ = self.spatial_before(hidden, route_bias=self.route_bias)
         hidden, _ = self.temporal(hidden)
-        # 只用最后一帧：spatial_after 是逐帧的（组间 attention + FFN），前几帧算了也不用
-        hidden, _ = self.spatial_after(hidden[:, -1], route_bias=self.route_bias)
+        hidden = hidden[:, -1]
+        if self.spatial_after is not None:
+            # 只用最后一帧：spatial_after 是逐帧的（组间 attention + FFN），前几帧算了也不用
+            hidden, _ = self.spatial_after(hidden, route_bias=self.route_bias)
         return hidden
 
-    # ---------- 各个头 ----------
+    # ---------- C 头 ----------
     def c_groups(self, k):
         return getattr(self, f"c_groups_{k}")
 
     def c_heads(self, h_columns, c0, ks):
         """档 ks（连续切片）的 logits 列表，每个 [B, 该档组数, 2R+1]；下一帧个数不在 [0, 容量] 内的类别被 mask。
 
-        h_columns [B, 列数, G, d]：每列各自的隐向量（顺序 C 下后面的列带着前面列的条件）。
+        h_columns [B, 列数, G, d]：每列各自的隐向量。
         """
         index = self.c_index[ks]                                                 # [K, 最多组数]
         x = h_columns.flatten(1, 2)[:, index]                                    # [B, K, 最多组数, d]
@@ -152,16 +201,16 @@ class Fabotron(nn.Module):
         return [part[:, :self.c_sizes[k], :2 * self.c_tiers[k][1] + 1]
                 for part, k in zip(logits.unbind(1), range(len(self.c_tiers))[ks])]
 
-    def c_logits(self, h, c0, draw=None):
+    def c_logits(self, h, c0, generator=None, sample=False):
         """全部 (列, 档) 的 logits（顺序同 c_tiers），各列都直接读 h、互不为条件。
 
-        draw 给定时顺带按 logits 抽样。返回 (logits 列表, 抽到的 Δ 列表或 None)。
+        sample=True 时顺带抽样。返回 (logits 列表, 抽到的 Δ 列表或 None)。
         """
         h_columns = h.unsqueeze(1).expand(-1, len(C_TARGETS), -1, -1)
         logits = self.c_heads(h_columns, c0, slice(None))
-        if draw is None:
+        if not sample:
             return logits, None
-        return logits, [draw(value) - tier for value, (_, tier) in zip(logits, self.c_tiers)]
+        return logits, [draw(value, generator) - tier for value, (_, tier) in zip(logits, self.c_tiers)]
 
     def c_classes(self, c0, c1):
         """真实的 C 变化 -> 各档的类别编号；超出本档范围的归到最外一格。"""
@@ -169,7 +218,7 @@ class Fabotron(nn.Module):
                 for k, (column, tier) in enumerate(self.c_tiers)]
 
     def c_apply(self, c0, values):
-        """各档的 Δ（[B, 该档组数]）写回 [B, G, 3]。"""
+        """各档的 Δ（[B, 该档组数]）写回 [B, G, 列数]。"""
         result = c0.clone().to(values[0].dtype if values else c0.dtype)
         for k, ((column, _), delta) in enumerate(zip(self.c_tiers, values)):
             groups = self.c_groups(k)
@@ -184,17 +233,36 @@ class Fabotron(nn.Module):
         result[..., idle] = torch.minimum(c1[..., idle], total - c1[..., down])
         return result
 
-    def comp_logits(self, h, cells0):
+    # ---------- 流量与阶段 ----------
+    def step_hidden(self, h, steps0, steps_previous=None):
+        """组隐向量 h [B,G,d] + 当前工步表 [B,S,K]（+ 上一帧工步表）-> 工步表示 [B,S,d]、投料表示 [B,P,d]。"""
         layout = self.layout
-        projected = self.comp_proj(h)
-        parts = []
-        for k, (weight, bias) in enumerate(zip(self.cell_out, self.cell_bias)):
-            part = torch.einsum("bgd,gcd->bgc", projected[:, layout.bucket_groups(k)], weight) + bias
-            parts.append(nn.functional.pad(part, (0, layout.max_cells - part.shape[-1]), value=MASKED))
-        logits = layout.unbucket(parts, 1)                                       # [B, G, 最大格子数]
-        previous = cells0 / cells0.sum(-1, keepdim=True).clamp(min=1)
-        logits = logits + self.persistence_weight * (previous + 1e-3).log()
-        return logits.masked_fill(~layout.cell_mask, MASKED)
+        own = steps0.float().log1p()
+        padded = torch.cat([own, own.new_zeros(own.shape[0], 1, own.shape[-1])], 1)
+        upstream = padded[:, layout.prev_step]                                   # 第一步的上一步 = 0
+        parts = [own, upstream]
+        if self.input_flows:
+            # 上一段 6h 的过线流量：由最后两帧精确反推（和训练目标同一个函数）
+            n_previous, n_now = steps_previous.float().sum(-1), steps0.float().sum(-1)
+            out, release = layout.flows(n_previous, n_now)
+            parts.append(torch.stack([layout.inflow(out, release), out], -1).log1p())
+        z = h[:, layout.step_group] + self.step_embedding + self.step_proj(torch.cat(parts, -1))
+        if self.step_decoder is not None:
+            z = self.step_decoder(z, h)
+        release = h.mean(1, keepdim=True) + self.release_embedding
+        return z, release
+
+    def flow_logits(self, z, release):
+        """[B, S+P, 类别]：前 S 行是各工步"想走的数"，后 P 行是各产品的投料。"""
+        return self.flow_head(torch.cat([z, release], 1)) + self.flow_bias
+
+    def stage_logits(self, z, steps0, n1, inflow, out):
+        """各工步下一帧 lot 的阶段分布 logits [B,S,K]；带"照抄上一帧阶段比例"项。"""
+        n0 = steps0.sum(-1)
+        condition = torch.stack([inflow, out, n0, n1], -1).float().log1p()
+        logits = self.stage_head(z + self.stage_condition(condition))
+        previous = steps0 / n0.clamp(min=1).unsqueeze(-1)
+        return logits + self.persistence_weight * (previous + 1e-3).log()
 
     def forward(self, x_counts, x_features, targets):
         """Teacher forcing：条件都用 targets 里的真实值。返回各头的 logits。"""
@@ -202,68 +270,43 @@ class Fabotron(nn.Module):
         c, _ = self.c_logits(h, targets["c0"])
         c_class = self.c_classes(targets["c0"], targets["c1"])
         h = h + self.c_condition(targets["c1_share"])
-        w = self.w_head(h)
-        h = h + self.w_embedding(targets["w_bin"])
-        q = self.q_head(h)
-        h = h + self.q_embedding(targets["q_bin"])
-        return {"c": c, "c_class": c_class, "w": w, "q": q, "comp": self.comp_logits(h, targets["cells0"])}
+        z, release = self.step_hidden(h, targets["steps0"], x_counts[:, -2])
+        return {"c": c, "c_class": c_class, "flow": self.flow_logits(z, release),
+                "stage": self.stage_logits(z, targets["steps0"], targets["n1"], targets["inflow"], targets["out"])}
 
-    def _ancestral(self, h, c0, cells0, generator=None):
-        """组内逐个抽样：C -> W|C -> Q|C,W -> 组内比例。返回各头的 logits 和抽到的值。"""
-        layout, coder = self.layout, self.coder
-
-        def draw(logits):
-            probs = logits.softmax(-1)
-            flat = torch.multinomial(probs.reshape(-1, probs.shape[-1]), 1, generator=generator)
-            return flat.reshape(probs.shape[:-1])
-
-        c, deltas = self.c_logits(h, c0, draw=draw)
+    # ---------- 抽样 ----------
+    def _sample_next(self, h, steps0, c0, generator=None, steps_previous=None):
+        """从 h 抽一份下一帧：C -> 流量（截断）-> 工步 lot 数 -> 阶段 -> 整数工步表。"""
+        layout = self.layout
+        _, deltas = self.c_logits(h, c0, generator, sample=True)
         c1 = self.c_feasible(self.c_apply(c0, deltas))
         h = h + self.c_condition(c1 / layout.capacity)
-        w = self.w_head(h)
-        w_bin = draw(w)
-        h = h + self.w_embedding(w_bin)
-        q = self.q_head(h)
-        q_bin = draw(q)
-        h = h + self.q_embedding(q_bin)
-        logits = {"c": c, "w": w, "q": q, "comp": self.comp_logits(h, cells0)}
-        return logits, {"c1": c1, "w_bin": w_bin, "q_bin": q_bin}
+        z, release_h = self.step_hidden(h, steps0, steps_previous)
+        wanted = draw(self.flow_logits(z, release_h), generator).float()         # [B, S+P]
+        n0 = steps0.sum(-1)
+        release = wanted[:, layout.steps:]
+        out = layout.capped_flows(n0, wanted[:, :layout.steps], release)
+        inflow = layout.inflow(out, release)
+        n1 = (n0 + inflow - out).round().clamp(min=0)
+        stages = self.stage_logits(z, steps0, n1, inflow, out).softmax(-1)
+        steps1 = split_counts(n1, stages, generator)
+        w1, q1 = layout.totals(steps1)
+        return {"steps1": steps1, "w1": w1, "q1": q1, "c1": c1, "out": out, "release": release}
 
     @torch.no_grad()
     def sample(self, x_counts, x_features, generator=None):
-        """抽一份下一帧：组级数值（已修成合法值）和组内比例。"""
-        layout, coder = self.layout, self.coder
-        w0, q0 = layout.totals(x_counts[:, -1])
-        logits, drawn = self._ancestral(self.encode(x_counts, x_features), layout.equipment(x_features[:, -1]),
-                                        layout.cells(x_counts[:, -1]), generator)
-        w1 = (w0 + coder.values(0, drawn["w_bin"]).round()).clamp(min=0)
-        q1 = torch.minimum((q0 + coder.values(1, drawn["q_bin"]).round()).clamp(min=0), w1)
-        return {"w1": w1, "q1": q1, **drawn, "composition": logits["comp"].softmax(-1)}
+        """抽一份下一帧（整数工步表 + 组级 W、Q、C）。"""
+        steps0 = x_counts[:, -1].float()
+        return self._sample_next(self.encode(x_counts, x_features), steps0,
+                                 self.layout.equipment(x_features[:, -1]), generator, x_counts[:, -2])
 
     @torch.no_grad()
-    def predict(self, x_counts, x_features, samples=8, generator=None):
-        """单步边际分布：沿 C->W->Q 链抽 samples 次，把各头的概率取平均。
-
-        训练时 W 头看的是真实 C、Q 头看的是真实 ΔW；评估点估计时不能这样（等于泄漏答案），
-        要像部署时一样用自己抽出来的值做条件，再对抽样取平均。
-        """
-        layout = self.layout
-        batch = x_counts.shape[0]
-        c0_single = layout.equipment(x_features[:, -1])
-        h = self.encode(x_counts, x_features).repeat(samples, 1, 1)
-        c0 = c0_single.repeat(samples, 1, 1)
-        cells0 = layout.cells(x_counts[:, -1]).repeat(samples, 1, 1)
-        logits, _ = self._ancestral(h, c0, cells0, generator)
-
-        def average(value):
-            probs = value.softmax(-1)
-            return probs.reshape(samples, batch, *probs.shape[1:]).mean(0)
-
-        # C 的期望个数：各档 Σ p·Δ 写回 [B, G, 3]
-        expected = [(average(value) * torch.arange(-tier, tier + 1, device=c0.device)).sum(-1)
-                    for value, (_, tier) in zip(logits["c"], self.c_tiers)]
-        return {"c_hat": self.c_apply(c0_single.float(), expected),
-                **{key: average(logits[key]) for key in ("w", "q", "comp")}}
+    def sample_many(self, x_counts, x_features, samples=8, generator=None):
+        """同一历史抽 samples 份下一帧（主干只算一次）。返回 w1、q1 [N,B,G]，c1 [N,B,G,列数]。"""
+        h = self.encode(x_counts, x_features)
+        steps0, c0 = x_counts[:, -1].float(), self.layout.equipment(x_features[:, -1])
+        drawn = [self._sample_next(h, steps0, c0, generator, x_counts[:, -2]) for _ in range(samples)]
+        return {key: torch.stack([d[key] for d in drawn]) for key in ("w1", "q1", "c1")}
 
     @classmethod
     def from_checkpoint(cls, checkpoint, route_bias=None):
@@ -273,6 +316,7 @@ class Fabotron(nn.Module):
         coder.load_state_dict({key[len("coder."):]: value for key, value in state.items() if key.startswith("coder.")})
         if route_bias is None:
             route_bias = state.get("route_bias")
-        model = cls(checkpoint["schema"], coder, **checkpoint["model_config"], route_bias=route_bias)
+        config = {"use_mb": True, **checkpoint["model_config"]}                 # 加开关之前的 checkpoint 读了 M/B
+        model = cls(checkpoint["schema"], coder, **config, route_bias=route_bias)
         model.load_state_dict(state)
         return model

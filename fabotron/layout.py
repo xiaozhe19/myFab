@@ -1,10 +1,13 @@
 """Token V2 的静态结构 + 预测目标的编码。
 
-- ``TokenLayout``：由 schema 推出的不变量（工步 -> 组、组内格子排布、设备台数）。
+- ``TokenLayout``：由 schema 推出的不变量（工步 -> 组、组内格子排布、设备台数、产品路线链）。
   一个"格子"= 一道路线工步 × 一个阶段。每组的格子数不同，这里按组补齐成
   [组数, 最大格子数] 的矩阵，补出来的位置用 mask 标掉。
+- 过线流量：每个产品的工步连续排成一条链。工步 s 的"出流" = 6h 内越过 s→s+1 边界的 lot 数，
+  产品的"投料" = 进入第一步的 lot 数；入流 = 上一步的出流（第一步 = 投料）。
+  下一帧工步 lot 数 = 原有 + 入流 − 出流，所以全厂 lot 守恒是结构保证的。
 - ``TargetCoder``：把相邻两帧变成模型要预测的离散类别，并保存训练集统计
-  （每组 σ、每个区间的代表值、先验频率）。它是模型的一部分，随 checkpoint 保存。
+  （C 的分档与先验、每个边界的流量先验）。它是模型的一部分，随 checkpoint 保存。
 """
 
 from __future__ import annotations
@@ -13,8 +16,8 @@ import torch
 from torch import nn
 
 V2 = "tool-group-token-v2"
-# ΔW/ΔQ 按 z = Δ / σ_g 切区间：0 附近细、两头粗；两端各一个"超出"区间，共 21 个。
-Z_EDGES = (0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+# 过线流量的类别：0..126 各一类，127 = "≥127"（训练集最大 99，>63 的只占 1e-5）
+FLOW_CLASSES = 128
 # C 块按台数互斥：空闲 + 忙 + 停机 = 总台数（total_tools 永远是 1）。
 # 只预测空闲和停机两列，忙 = 总 − 空闲 − 停机，由它们算出。
 C_TARGETS = ("idle_tools", "down_tools")
@@ -90,6 +93,57 @@ class TokenLayout(nn.Module):
         self.wip_scale = float(schema["normalization"]["W"])
         self.queue_scale = float(schema["normalization"]["Q"])
 
+        # 路线链：每个产品的工步必须连续排列、route_index 递增
+        rows, products, starts = schema["steps"], [], []
+        for i, (product, route_index, *_rest) in enumerate(rows):
+            if i == 0 or product != rows[i - 1][0]:
+                if product in products:
+                    raise ValueError(f"steps of product {product} must be contiguous")
+                products.append(product)
+                starts.append(i)
+            elif route_index <= rows[i - 1][1]:
+                raise ValueError(f"route_index must increase within product {product}")
+        self.products = products
+        self.segments = list(zip(starts, starts[1:] + [steps]))                # 每个产品的 [起, 止)
+        previous = torch.arange(steps) - 1
+        previous[starts] = steps                                                # 第一步的"上一步"指向补的 0 行
+        self.register_buffer("prev_step", previous, persistent=False)
+
+    # ---------- 过线流量 ----------
+    def flows(self, n0: torch.Tensor, n1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """两帧各工步 lot 数 [..., S] -> (出流 [..., S], 投料 [..., P])。
+
+        每条链：出流_s = 投料 + Σ_{j≤s}(n0_j − n1_j)；投料取使全部出流 ≥ 0 的最小值
+        （6h 内总有某个边界无人通过，这个最小值就是真实投料；返工表现为那一段净流量变小）。
+        """
+        delta = (n0 - n1).float()
+        outs, releases = [], []
+        for a, b in self.segments:
+            cumulative = delta[..., a:b].cumsum(-1)
+            release = (-cumulative.min(-1).values).clamp(min=0)
+            outs.append(cumulative + release.unsqueeze(-1))
+            releases.append(release)
+        return torch.cat(outs, -1), torch.stack(releases, -1)
+
+    def inflow(self, out: torch.Tensor, release: torch.Tensor) -> torch.Tensor:
+        """入流 [..., S]：第一步 = 投料，其余 = 上一步的出流。"""
+        parts = []
+        for p, (a, b) in enumerate(self.segments):
+            parts += [release[..., p:p + 1], out[..., a:b - 1]]
+        return torch.cat(parts, -1)
+
+    def capped_flows(self, n0: torch.Tensor, wanted: torch.Tensor, release: torch.Tensor) -> torch.Tensor:
+        """出流_s = min(想走的数_s, n0_s + 入流_s)：出去的不能多于原有的 + 刚进来的。
+
+        沿链递推的闭式解：出流_s = C_s + min(投料, min_{k≤s}(想走_k − C_k))，C = 本产品 n0 的前缀和。
+        """
+        outs = []
+        for p, (a, b) in enumerate(self.segments):
+            prefix = n0[..., a:b].float().cumsum(-1)
+            sequence = torch.cat([release[..., p:p + 1].float(), wanted[..., a:b].float() - prefix], -1)
+            outs.append(prefix + sequence.cummin(-1).values[..., 1:])
+        return torch.cat(outs, -1)
+
     def totals(self, counts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """工步表 [..., S, K] -> 每组 W、Q [..., G]（按"工步 -> 组"加起来）。"""
         lead = counts.shape[:-2]
@@ -130,31 +184,18 @@ class TokenLayout(nn.Module):
 
 
 class TargetCoder(nn.Module):
-    """相邻两帧 -> 离散目标；统计量只用训练集拟合（calibrate）。"""
+    """相邻两帧 -> 训练目标；统计量只用训练集拟合（calibrate）。"""
 
-    def __init__(self, layout: TokenLayout, z_edges=Z_EDGES) -> None:
+    def __init__(self, layout: TokenLayout) -> None:
         super().__init__()
         self.layout = layout
-        edges = sorted({float(e) for e in z_edges})
-        if not edges or edges[0] <= 0:
-            raise ValueError("z_edges must be positive")
-        self.register_buffer("edges", torch.tensor([-e for e in reversed(edges)] + edges))
-        self.bins = len(edges) * 2 + 1
         g = layout.groups
-        # [2, G]：第 0 行 ΔW，第 1 行 ΔQ。
-        self.register_buffer("sigma", torch.ones(2, g))
-        # 每组每个区间的代表值（训练集里落进该区间的 Δ 的平均，单位 lot）。
-        self.register_buffer("bin_values", torch.zeros(2, g, self.bins))
-        self.register_buffer("bin_prior", torch.zeros(2, self.bins))           # 全部组合起来的 log 频率
         # C：每组每列所在的档 R [G, 列数]；各列 Δ 的全局 log 频率（−512..512），用于初始化各档的偏置
         self.register_buffer("c_tier", torch.zeros(g, len(C_TARGETS), dtype=torch.long))
         self.register_buffer("c_prior", torch.zeros(len(C_TARGETS), 2 * C_HIST + 1))
+        # 流量：每个边界（S 个出流 + P 个投料）各类别的 log 频率，用于初始化流量头的偏置
+        self.register_buffer("flow_prior", torch.zeros(layout.steps + len(layout.segments), FLOW_CLASSES))
         self.register_buffer("calibrated", torch.tensor(False))
-
-    # ---------- 目标 ----------
-    def bucket(self, delta: torch.Tensor, which: int) -> torch.Tensor:
-        """Δ [..., G] -> 区间编号 [..., G]。"""
-        return torch.bucketize(delta / self.sigma[which], self.edges)
 
     def tiers(self) -> list[tuple[int, int, list[int]]]:
         """(列, 档 R, 属于这一档的组) 的列表；只包含有组的档。"""
@@ -169,52 +210,49 @@ class TargetCoder(nn.Module):
     @torch.no_grad()
     def targets(self, x_counts, x_features, y_counts, y_features) -> dict:
         layout = self.layout
-        w0, q0 = layout.totals(x_counts[:, -1])
-        w1, q1 = layout.totals(y_counts)
+        steps0, steps1 = x_counts[:, -1].float(), y_counts.float()              # [B, S, K]
+        n0, n1 = steps0.sum(-1), steps1.sum(-1)                                  # 各工步 lot 数 [B, S]
+        out, release = layout.flows(n0, n1)
+        inflow = layout.inflow(out, release)
+        flow = torch.cat([out, release], -1)                                     # [B, S + P]
+        # 可走数：出流 ≤ 原有 + 入流；投料没有上限
+        available = torch.cat([n0 + inflow, torch.full_like(release, float("inf"))], -1)
+        w0, q0 = layout.totals(steps0)
+        w1, q1 = layout.totals(steps1)
         c0, c1 = layout.equipment(x_features[:, -1]), layout.equipment(y_features)
         return {
-            "w0": w0, "q0": q0, "w1": w1, "q1": q1,
-            "w_bin": self.bucket(w1 - w0, 0), "q_bin": self.bucket(q1 - q0, 1),
-            "c0": c0, "c1": c1,
+            "w0": w0, "q0": q0, "w1": w1, "q1": q1, "c0": c0, "c1": c1,
             "c1_share": y_features[..., layout.c_columns],
-            "cells0": layout.cells(x_counts[:, -1]), "cells1": layout.cells(y_counts),
+            "steps0": steps0, "steps1": steps1, "n1": n1,
+            "out": out, "release": release, "inflow": inflow,
+            "flow_class": flow.clamp(max=FLOW_CLASSES - 1).long(),
+            "flow_cap": available.clamp(max=FLOW_CLASSES - 1).long(),
+            "flow_active": available > 0,
         }
-
-    def values(self, which: int, bins: torch.Tensor) -> torch.Tensor:
-        """区间编号 [B, G] -> 代表值 Δ（lot，未取整）。"""
-        table = self.bin_values[which]                                          # [G, bins]
-        return table.unsqueeze(0).expand(bins.shape[0], -1, -1).gather(-1, bins.unsqueeze(-1)).squeeze(-1)
 
     # ---------- 用训练集拟合 ----------
     @torch.no_grad()
     def calibrate(self, dataset) -> dict:
         """dataset: TokenSequenceDataset（训练集）。只用其中作为标签出现的帧。"""
         layout, history = self.layout, dataset.history_len
-        deltas, c_deltas = [[], []], []
+        c_deltas, flow_classes = [], []
         for trajectory, segment in zip(dataset.trajectories, dataset.segments):
             start, stop = segment["snapshot_start"] + history, segment["snapshot_stop_exclusive"]
-            counts = trajectory.step_counts[start - 1:stop]
-            wip, queue = layout.totals(counts)
-            deltas[0].append(wip.diff(dim=0))
-            deltas[1].append(queue.diff(dim=0))
+            lots = trajectory.step_counts[start - 1:stop].float().sum(-1)        # [N+1, S]
+            out, release = layout.flows(lots[:-1], lots[1:])
+            flow_classes.append(torch.cat([out, release], -1).clamp(max=FLOW_CLASSES - 1).long())
             equipment = layout.equipment(trajectory.group_features[start - 1:stop])
             c_deltas.append(equipment.diff(dim=0))                               # [N, G, 列数]
         stats = {}
-        for which, name in enumerate(("W", "Q")):
-            delta = torch.cat(deltas[which])                                    # [N, G]
-            sigma = delta.std(0, unbiased=False)
-            sigma = torch.where(sigma > 1e-6, sigma, torch.ones_like(sigma))
-            self.sigma[which] = sigma
-            bins = torch.bucketize(delta / sigma, self.edges)
-            # 区间代表值：落进来的 Δ 的平均；空区间用区间中心 × σ（最外两格用 ±8σ）。
-            centers = torch.cat([self.edges[:1] - 2.0, (self.edges[1:] + self.edges[:-1]) / 2, self.edges[-1:] + 2.0])
-            fallback = centers.unsqueeze(0) * sigma.unsqueeze(1)                 # [G, bins]
-            total = torch.zeros(layout.groups, self.bins).scatter_add_(1, bins.T, delta.T)
-            count = torch.zeros(layout.groups, self.bins).scatter_add_(1, bins.T, torch.ones_like(delta.T))
-            self.bin_values[which] = torch.where(count > 0, total / count.clamp(min=1), fallback)
-            frequency = count.sum(0) + 1.0
-            self.bin_prior[which] = (frequency / frequency.sum()).log()
-            stats[name] = {"sigma": sigma.tolist(), "bin_frequency": (count.sum(0) / count.sum()).tolist()}
+        classes = torch.cat(flow_classes)                                        # [N, S + P]
+        boundaries = classes.shape[1]
+        count = torch.zeros(boundaries * FLOW_CLASSES)
+        flat = (torch.arange(boundaries) * FLOW_CLASSES + classes).reshape(-1)
+        count.scatter_add_(0, flat, torch.ones(flat.numel()))
+        count = count.reshape(boundaries, FLOW_CLASSES) + 0.1
+        self.flow_prior.copy_((count / count.sum(-1, keepdim=True)).log())
+        stats["flow"] = {"max": int(classes.max()), "mean": float(classes.float().mean()),
+                         "release_mean": classes[:, layout.steps:].float().mean(0).tolist()}
         c_delta = torch.cat(c_deltas)                                            # [N, G, 列数]
         largest = c_delta.abs().amax(0).float()                                  # 训练集里的最大 |Δ|
         needed = torch.minimum(torch.ceil(largest * 1.25) + 1, layout.capacity).clamp(min=1)
@@ -227,4 +265,4 @@ class TargetCoder(nn.Module):
         self.calibrated.fill_(True)
         tier_counts = {C_TARGETS[c]: {str(r): len(g) for cc, r, g in self.tiers() if cc == c} for c in range(len(C_TARGETS))}
         stats["C"] = {"max_abs_change": largest.tolist(), "tier": self.c_tier.tolist(), "groups_per_tier": tier_counts}
-        return {"z_edges": self.edges.tolist(), "bins": self.bins, **stats}
+        return {"flow_classes": FLOW_CLASSES, **stats}

@@ -58,7 +58,7 @@ def evaluate_loss(model, loader, objective, device):
         tables, _ = to_device(batch, device)
         targets = model.coder.targets(*tables)
         outputs = model(tables[0], tables[1], targets)
-        if not torch.stack([torch.isfinite(v).all() for v in [outputs["w"], outputs["q"], *outputs["c"]]]).all():
+        if not torch.stack([torch.isfinite(v).all() for v in [outputs["flow"], outputs["stage"], *outputs["c"]]]).all():
             raise RuntimeError("Non-finite logits")
         size = len(tables[0])
         for name, value in objective.components(outputs, targets).items():
@@ -74,8 +74,8 @@ def evaluate_loss(model, loader, objective, device):
 def evaluate(model, loader, objective, device, trajectories, persistence=False, samples=8, seed=0):
     """persistence=True: 下一帧 = 上一帧，在完全相同的样本上算点估计指标。
 
-    模型：联合 NLL 用 teacher forcing；点估计用 ``model.predict`` 的边际分布（抽 samples 次，
-    固定随机种子，所以每个 epoch 的评估可比）。
+    模型：联合 NLL 用 teacher forcing；分布指标用 ``model.sample_many`` 抽 samples 份下一帧
+    （固定随机种子，所以每个 epoch 的评估可比；覆盖率按秩 PIT 算，对 samples 无偏）。
     """
     model.eval()
     generator = torch.Generator(device=device).manual_seed(seed)
@@ -86,22 +86,22 @@ def evaluate(model, loader, objective, device, trajectories, persistence=False, 
     for batch in loader:
         tables, indices = to_device(batch, device)
         targets = coder.targets(*tables)
-        outputs = probs = None
+        outputs = ensemble = None
         if not persistence:
             outputs = model(tables[0], tables[1], targets)
-            if not torch.stack([torch.isfinite(v).all() for v in [outputs["w"], outputs["q"], *outputs["c"]]]).all():
+            if not torch.stack([torch.isfinite(v).all() for v in [outputs["flow"], outputs["stage"], *outputs["c"]]]).all():
                 raise RuntimeError("Non-finite logits")
-            probs = model.predict(tables[0], tables[1], samples, generator)
-        total.update(targets, probs, outputs)
+            ensemble = model.sample_many(tables[0], tables[1], samples, generator)
+        total.update(targets, ensemble, outputs)
         for index in indices.unique().tolist():
             mask = (indices == index).to(device)
             sub_targets = {key: value[mask] for key, value in targets.items()}
-            def pick(result):
+            def pick(result, dim=0):
                 if result is None:
                     return None
-                return {key: [v[mask] for v in value] if isinstance(value, list) else value[mask]
+                return {key: [v[mask] for v in value] if isinstance(value, list) else value.index_select(dim, mask.nonzero().squeeze(1))
                         for key, value in result.items()}
-            separate[index].update(sub_targets, pick(probs), pick(outputs))
+            separate[index].update(sub_targets, pick(ensemble, dim=1), pick(outputs))
     result = total.result()
     result["per_trajectory"] = [
         {"name": trajectories[index].name, "database": str(trajectories[index].database),
@@ -155,11 +155,16 @@ def parse_args(argv=None):
     parser.add_argument("--history-len", type=int, default=8)
     parser.add_argument("--train-fraction", type=float, default=0.7)
     parser.add_argument("--val-fraction", type=float, default=0.15)
-    for name in ("c", "w", "q", "p"):
+    for name in ("c", "f", "p"):
         parser.add_argument(f"--lambda-{name}", type=float, default=1.0)
     parser.add_argument("--d-model", type=int, default=64)
     parser.add_argument("--ff-mult", type=int, default=4)
     parser.add_argument("--c-hidden", type=int, help="C head hidden width; default = d_model")
+    parser.add_argument("--use-mb", action="store_true", help="Also read the M/B (PM / breakdown down-share) feature blocks")
+    parser.add_argument("--decoder", choices=("sts", "step", "sts+step"), default="sts",
+                        help="After T: group S (default), step block instead of the last S, or group S then step block")
+    parser.add_argument("--head", choices=("mlp", "linear"), default="mlp", help="Flow / stage head: MLP or LayerNorm+Linear")
+    parser.add_argument("--input-flows", action="store_true", help="Add the last interval's step inflow/outflow to the step inputs")
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=50)
@@ -175,6 +180,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.collection_manifest and (args.run_id is not None or args.train_fraction != 0.7 or args.val_fraction != 0.15):
         parser.error("Collection manifests define runs and whole-seed splits; do not override them with temporal split options")
+    if args.input_flows and args.history_len < 2:
+        parser.error("--input-flows needs at least two history frames")
     if min(args.history_len, args.batch_size, args.epochs, args.patience, args.threads, args.ff_mult) < 1:
         parser.error("Lengths, batch size, epochs, patience, threads and ff-mult must be positive")
     if args.d_model < 2 or args.d_model % 2:
@@ -216,7 +223,7 @@ def main(argv=None):
         trajectories = load_trajectories(databases, run_id=args.run_id, max_snapshots=args.max_snapshots)
         datasets = make_datasets(trajectories, args.history_len, args.train_fraction, args.val_fraction)
     schema = trajectories[0].schema
-    objective = FabotronLoss({"C": args.lambda_c, "W": args.lambda_w, "Q": args.lambda_q, "P": args.lambda_p})
+    objective = FabotronLoss({"C": args.lambda_c, "F": args.lambda_f, "P": args.lambda_p})
     generator = torch.Generator().manual_seed(args.seed)
     loaders = {
         name: DataLoader(dataset, batch_size=args.batch_size, shuffle=name == "train", num_workers=0,
@@ -225,8 +232,9 @@ def main(argv=None):
     }
     print("Sequences: " + ", ".join(f"{name}={len(dataset)}" for name, dataset in datasets.items()), flush=True)
     bias = None if args.no_route_bias else build_bias(args.model_database, trajectories[0])
-    model_config = {"d_model": args.d_model, "ff_mult": args.ff_mult, "dropout": args.dropout, "c_hidden": args.c_hidden}
-    # 只用训练集拟合 σ、区间代表值、C 的分档和先验，再按分档建模型。
+    model_config = {"d_model": args.d_model, "ff_mult": args.ff_mult, "dropout": args.dropout, "c_hidden": args.c_hidden,
+                    "use_mb": args.use_mb, "decoder": args.decoder, "head_type": args.head, "input_flows": args.input_flows}
+    # 只用训练集拟合 C 的分档和先验、各边界的流量先验，再按分档建模型。
     # 末层置零 + 偏置 = 先验，初始输出就是边际分布。
     coder = TargetCoder(TokenLayout(schema))
     calibration = coder.calibrate(datasets["train"])
@@ -292,7 +300,8 @@ def main(argv=None):
             best_loss, best_epoch = validation["loss"], epoch
             save_checkpoint(epoch, validation)
         write_json(output_dir / "history.json", history)
-        metric = f" WIP MAE={validation['wip_mae_lots']:.3f}" if full_eval else ""
+        metric = (f" WIP MAE={validation['wip_mae_lots']:.3f} total WIP bias={validation['total_wip_bias_lots']:+.2f}"
+                  if full_eval else "")
         print(f"Epoch {epoch:03d}: train={row['train_loss']:.6f} validation={validation['loss']:.6f}"
               f"{metric} best_epoch={best_epoch} ({row['seconds']:.1f}s)", flush=True)
         if epoch - best_epoch >= args.patience:
@@ -308,14 +317,15 @@ def main(argv=None):
         "wall_seconds": time.perf_counter() - started, "checkpoint": str(checkpoint_path),
         "input_shape": {"step_counts": ["batch", args.history_len, *schema["step_counts"]["shape"]],
                         "group_features": ["batch", args.history_len, *schema["group_features"]["shape"]]},
-        "output": "categorical: C change per column, ΔW/ΔQ sigma bins, per-group cell composition",
+        "output": "categorical: C change per column, per-boundary flows (step outflow, product release), per-step stage composition",
         "loss": objective.configuration(), "initial_validation": initial_validation,
         "selected_validation": selected_validation, "selected_test": selected_test,
         "persistence_validation": baseline_validation, "persistence_test": baseline_test,
         "limitations": [
-            "Point metrics use the median bin's in-bin mean; binning adds about 0.5 lot quantization error to WIP MAE.",
-            "Groups are sampled independently given the history: fab-wide lot conservation is not enforced.",
-            "M/B are not predicted; policy is an input. Persistence has no likelihood, only point metrics.",
+            "Distribution metrics come from sampled next frames (rank PIT coverage, fair CRPS).",
+            "Lots are conserved by construction (next = on hand + inflow - outflow); wanted flows are independent across boundaries given the history.",
+            ("M/B are read as inputs but not predicted" if args.use_mb else "M/B feature blocks are not used")
+            + "; policy is an input. Persistence has no likelihood, only point metrics.",
             ("Simulation seeds are held out by the collection manifest; no rollout evaluation is performed."
              if args.collection_manifest else
              "Time holdout within a trajectory is not independent simulation-seed evaluation; no rollout evaluation is performed."),
