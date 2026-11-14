@@ -32,15 +32,8 @@ from fabotron.model.step_decoder_block import StepDecoderBlock
 from fabotron.model.temporal_transformer_block import TemporalTransformerBlock
 
 MASKED = -1e9
-# T 之后的结构：sts = 组级 S（原来的）；step = 工步块替换最后的 S；sts+step = 组级 S 之后再接工步块
-DECODERS = ("sts", "step", "sts+step")
-HEADS = ("mlp", "linear")
-
-
-def head(d_model, out_dim, kind="mlp"):
-    """mlp：LayerNorm → Linear → GELU → Linear；linear：LayerNorm → Linear。最后一层总是 Linear（初始化时置零）。"""
-    if kind == "linear":
-        return nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, out_dim))
+def head(d_model, out_dim):
+    """LayerNorm → Linear → GELU → Linear。"""
     return nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, out_dim))
 
 
@@ -65,16 +58,13 @@ def split_counts(total, probs, generator=None):
 
 
 class Fabotron(nn.Module):
-    def __init__(self, schema, coder, d_model=64, ff_mult=4, dropout=0.1, route_bias=None, c_hidden=None, use_mb=False,
-                 decoder="sts", head_type="mlp", input_flows=False):
+    def __init__(self, schema, coder, d_model=64, ff_mult=4, dropout=0.1, route_bias=None, c_hidden=None, use_mb=False):
         super().__init__()
         if not bool(coder.calibrated):
             raise ValueError("calibrate the TargetCoder before building the model (C tiers come from data)")
-        if decoder not in DECODERS or head_type not in HEADS:
-            raise ValueError(f"decoder must be one of {DECODERS}, head_type one of {HEADS}")
         self.coder, self.layout = coder, coder.layout
         layout = self.layout
-        self.use_mb, self.decoder, self.head_type, self.input_flows = use_mb, decoder, head_type, input_flows
+        self.use_mb = use_mb
 
         # ---- 输入编码 ----
         # 每个格子一个向量，按格子数分档存放：每档 [本档组数, 本档宽度, d]（见 TokenLayout.cell_buckets），
@@ -96,10 +86,7 @@ class Fabotron(nn.Module):
         # ---- 主干 ----
         self.spatial_before = SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
         self.temporal = TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
-        self.spatial_after = (SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
-                              if decoder in ("sts", "sts+step") else None)
-        self.step_decoder = (StepDecoderBlock(layout, d_model, ff_mult=ff_mult, dropout=dropout)
-                             if decoder in ("step", "sts+step") else None)
+        self.step_decoder = StepDecoderBlock(layout, d_model, ff_mult=ff_mult, dropout=dropout)
         self.register_buffer("route_bias", None if route_bias is None else route_bias.detach().clone())
 
         # ---- C 头 ----
@@ -134,12 +121,12 @@ class Fabotron(nn.Module):
         stages, products = layout.stages, len(layout.segments)
         self.step_embedding = nn.Parameter(torch.randn(layout.steps, d_model) * 0.02)
         # 本步、上一步各阶段的 log1p(lot 数)；input_flows 时再加上一段（倒数第二帧 -> 最后一帧）的 log1p(入流, 出流)
-        self.step_proj = nn.Linear(2 * stages + (2 if input_flows else 0), d_model)
+        self.step_proj = nn.Linear(2 * stages + 2, d_model)
         self.release_embedding = nn.Parameter(torch.randn(products, d_model) * 0.02)
-        self.flow_head = head(d_model, FLOW_CLASSES, head_type)
+        self.flow_head = head(d_model, FLOW_CLASSES)
         self.flow_bias = nn.Parameter(torch.zeros(layout.steps + products, FLOW_CLASSES))   # 每个边界自己的偏置
         self.stage_condition = nn.Linear(4, d_model)                             # log1p(入流, 出流, 原有, 下一帧)
-        self.stage_head = head(d_model, stages, head_type)
+        self.stage_head = head(d_model, stages)
         # 照抄上一帧阶段比例的强度；初值 1 = 一开始就接近"抄上一个"
         self.persistence_weight = nn.Parameter(torch.ones(()))
 
@@ -175,9 +162,6 @@ class Fabotron(nn.Module):
         hidden, _ = self.spatial_before(hidden, route_bias=self.route_bias)
         hidden, _ = self.temporal(hidden)
         hidden = hidden[:, -1]
-        if self.spatial_after is not None:
-            # 只用最后一帧：spatial_after 是逐帧的（组间 attention + FFN），前几帧算了也不用
-            hidden, _ = self.spatial_after(hidden, route_bias=self.route_bias)
         return hidden
 
     # ---------- C 头 ----------
@@ -241,14 +225,12 @@ class Fabotron(nn.Module):
         padded = torch.cat([own, own.new_zeros(own.shape[0], 1, own.shape[-1])], 1)
         upstream = padded[:, layout.prev_step]                                   # 第一步的上一步 = 0
         parts = [own, upstream]
-        if self.input_flows:
-            # 上一段 6h 的过线流量：由最后两帧精确反推（和训练目标同一个函数）
-            n_previous, n_now = steps_previous.float().sum(-1), steps0.float().sum(-1)
-            out, release = layout.flows(n_previous, n_now)
-            parts.append(torch.stack([layout.inflow(out, release), out], -1).log1p())
+        # 上一段 6h 的过线流量由最后两帧反推。
+        n_previous, n_now = steps_previous.float().sum(-1), steps0.float().sum(-1)
+        out, release = layout.flows(n_previous, n_now)
+        parts.append(torch.stack([layout.inflow(out, release), out], -1).log1p())
         z = h[:, layout.step_group] + self.step_embedding + self.step_proj(torch.cat(parts, -1))
-        if self.step_decoder is not None:
-            z = self.step_decoder(z, h)
+        z = self.step_decoder(z, h)
         release = h.mean(1, keepdim=True) + self.release_embedding
         return z, release
 
@@ -316,7 +298,9 @@ class Fabotron(nn.Module):
         coder.load_state_dict({key[len("coder."):]: value for key, value in state.items() if key.startswith("coder.")})
         if route_bias is None:
             route_bias = state.get("route_bias")
-        config = {"use_mb": True, **checkpoint["model_config"]}                 # 加开关之前的 checkpoint 读了 M/B
+        if "step_decoder.upstream_gate_logits" not in state:
+            raise ValueError("Checkpoint uses the previous architecture; load it with the code from its training commit")
+        config = {"use_mb": True, **checkpoint["model_config"]}
         model = cls(checkpoint["schema"], coder, **config, route_bias=route_bias)
         model.load_state_dict(state)
         return model

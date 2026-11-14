@@ -11,7 +11,8 @@
 import torch
 from torch import nn
 
-UPSTREAM = 4
+UPSTREAM = 12
+UPSTREAM_THRESHOLD = 0.1
 STEP_BUCKETS = (2, 9, 36)          # 每组工步数的分档上界（最后一档到最大工步数）
 
 
@@ -25,18 +26,48 @@ class _Attention(nn.Module):
         self.v_proj = nn.Linear(d_model, d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-    def forward(self, x, memory, mask=None):
+    def forward(self, x, memory, mask=None, log_gate=None):
         """x [..., Q, d]，memory [..., K, d]，mask [..., Q, K] 或可广播。"""
         q, k, v = self.q_proj(x), self.k_proj(memory), self.v_proj(memory)
         scores = q @ k.transpose(-2, -1) / (q.shape[-1] ** 0.5)
+        if log_gate is not None:
+            scores = scores + log_gate
         if mask is not None:
             scores = scores.masked_fill(mask, float("-inf"))
         return self.out_proj(torch.softmax(scores, dim=-1) @ v)
+
+    def indexed(self, x, index, mask, log_gate):
+        """每个工步先投影一次，再按上游索引取 K/V，避免对重复邻居重复投影。"""
+        q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        zero = k.new_zeros(k.shape[0], 1, k.shape[-1])
+        k = torch.cat([k, zero], 1)[:, index]
+        v = torch.cat([v, zero], 1)[:, index]
+        scores = (q.unsqueeze(2) * k).sum(-1) / (q.shape[-1] ** 0.5)
+        scores = (scores + log_gate).masked_fill(mask, float("-inf"))
+        output = (torch.softmax(scores, dim=-1).unsqueeze(-1) * v).sum(-2)
+        return self.out_proj(output)
+
+    def grouped(self, x, indices):
+        """对真实工步只投影一次，再分档收集；补位只参与 mask。"""
+        q, k, v = (layer(x) for layer in (self.q_proj, self.k_proj, self.v_proj))
+        zero = x.new_zeros(x.shape[0], 1, x.shape[-1])
+        q, k, v = (torch.cat([part, zero], 1) for part in (q, k, v))
+        result = []
+        for index in indices:
+            query, key, value = q[:, index], k[:, index], v[:, index]
+            scores = query @ key.transpose(-2, -1) / (query.shape[-1] ** 0.5)
+            scores = scores.masked_fill((index == x.shape[1])[None, :, None, :], float("-inf"))
+            output = torch.softmax(scores, -1) @ value
+            result.append(self.out_proj(output).reshape(x.shape[0], -1, x.shape[-1]))
+        return result
 
 
 class StepDecoderBlock(nn.Module):
     def __init__(self, layout, d_model, ff_mult=4, dropout=0.1):
         super().__init__()
+        self.upstream_threshold = UPSTREAM_THRESHOLD
+        # sigmoid(2) ≈ 0.88，初始时保留上游信息；自身始终保持权重 1。
+        self.upstream_gate_logits = nn.Parameter(torch.full((UPSTREAM,), 2.0))
         steps = layout.steps
         # ② 上游：第 0 列是自己，后面依次是上一步、上上步……；越过产品起点的指向补位行（steps）
         hops = [torch.arange(steps)]
@@ -83,6 +114,10 @@ class StepDecoderBlock(nn.Module):
     def group_index(self, k):
         return getattr(self, f"group_index_{k}")
 
+    def upstream_gate_values(self):
+        """共享的上游距离门控；自身不在此向量中。"""
+        return self.upstream_gate_logits.sigmoid()
+
     def forward(self, z, h):
         """z [B,S,d]（工步），h [B,G,d]（组）-> [B,S,d]。"""
         batch, _, d = z.shape
@@ -90,19 +125,17 @@ class StepDecoderBlock(nn.Module):
         z = z + self.dropout(self.cross(self.norm_cross(z), self.norm_memory(h)))
         # ② 看上游（含自己）：[B,S,1+UPSTREAM,d]
         x = self.norm_up(z)
-        padded = torch.cat([x, x.new_zeros(batch, 1, d)], 1)
-        neighbours = padded[:, self.upstream]
-        update = self.up(x.unsqueeze(2), neighbours, self.upstream_mask[None, :, None, :]).squeeze(2)
+        gate = self.upstream_gate_values()
+        gate = torch.cat([gate.new_ones(1), gate])
+        log_gate = gate.clamp_min(1e-8).log()
+        mask = self.upstream_mask
+        if not self.training:
+            mask = mask | (gate < self.upstream_threshold)[None, :]
+        update = self.up.indexed(x, self.upstream, mask[None, :, :], log_gate)
         z = z + self.dropout(update)
         # ③ 看同组：每档 [B, 组数, 宽度, d]，补位不看；再按 group_slot 取回每道工步
         x = self.norm_group(z)
-        padded = torch.cat([x, x.new_zeros(batch, 1, d)], 1)
-        parts = []
-        for k in range(len(self.buckets)):
-            index = self.group_index(k)
-            members = padded[:, index]
-            mask = (index == z.shape[1])[None, :, None, :]
-            parts.append(self.group(members, members, mask).reshape(batch, -1, d))
+        parts = self.group.grouped(x, [self.group_index(k) for k in range(len(self.buckets))])
         update = torch.cat(parts, 1)[:, self.group_slot]
         z = z + self.dropout(update)
         return z + self.dropout(self.ffn(self.norm_ffn(z)))

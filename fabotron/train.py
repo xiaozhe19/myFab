@@ -22,11 +22,13 @@ from fabotron.dataset import load_collection_datasets, load_trajectories, make_d
 from fabotron.loss import FabotronLoss, StateMetrics
 from fabotron.layout import TargetCoder, TokenLayout
 from fabotron.model.fabotron import Fabotron
+from fabotron.model.step_decoder_block import UPSTREAM, UPSTREAM_THRESHOLD
 
 
 ROOT = Path(__file__).resolve().parents[1]
 HK_TIME = timezone(timedelta(hours=8))
 EVAL_INTERVAL = 10   # 每 10 个 epoch 做一次完整抽样评估（其余 epoch 只算验证 loss）
+UPSTREAM_SPARSITY = 0.001
 
 
 def to_device(batch, device):
@@ -40,6 +42,7 @@ def train_one_batch(model, tables, optimizer, objective, grad_clip=1.0):
     x_counts, x_features, _, _ = tables
     targets = model.coder.targets(*tables)
     loss, _ = objective(model(x_counts, x_features, targets), targets)
+    loss = loss + UPSTREAM_SPARSITY * model.step_decoder.upstream_gate_values().mean()
     if not torch.isfinite(loss):
         raise RuntimeError("Non-finite training loss")
     loss.backward()
@@ -157,31 +160,27 @@ def parse_args(argv=None):
     parser.add_argument("--val-fraction", type=float, default=0.15)
     for name in ("c", "f", "p"):
         parser.add_argument(f"--lambda-{name}", type=float, default=1.0)
-    parser.add_argument("--d-model", type=int, default=64)
+    parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--ff-mult", type=int, default=4)
     parser.add_argument("--c-hidden", type=int, help="C head hidden width; default = d_model")
     parser.add_argument("--use-mb", action="store_true", help="Also read the M/B (PM / breakdown down-share) feature blocks")
-    parser.add_argument("--decoder", choices=("sts", "step", "sts+step"), default="sts",
-                        help="After T: group S (default), step block instead of the last S, or group S then step block")
-    parser.add_argument("--head", choices=("mlp", "linear"), default="mlp", help="Flow / stage head: MLP or LayerNorm+Linear")
-    parser.add_argument("--input-flows", action="store_true", help="Add the last interval's step inflow/outflow to the step inputs")
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--patience", type=int, default=10)
-    parser.add_argument("--lr", type=float, default=0.001)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--patience", type=int, default=12)
+    parser.add_argument("--lr", type=float, default=0.002)
     parser.add_argument("--weight-decay", type=float, default=0.0001)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--max-snapshots", type=int, help="Prefix per run, for short smoke checks")
     args = parser.parse_args(argv)
     if args.collection_manifest and (args.run_id is not None or args.train_fraction != 0.7 or args.val_fraction != 0.15):
         parser.error("Collection manifests define runs and whole-seed splits; do not override them with temporal split options")
-    if args.input_flows and args.history_len < 2:
-        parser.error("--input-flows needs at least two history frames")
+    if args.history_len < 2:
+        parser.error("The flow input needs at least two history frames")
     if min(args.history_len, args.batch_size, args.epochs, args.patience, args.threads, args.ff_mult) < 1:
         parser.error("Lengths, batch size, epochs, patience, threads and ff-mult must be positive")
     if args.d_model < 2 or args.d_model % 2:
@@ -233,7 +232,7 @@ def main(argv=None):
     print("Sequences: " + ", ".join(f"{name}={len(dataset)}" for name, dataset in datasets.items()), flush=True)
     bias = None if args.no_route_bias else build_bias(args.model_database, trajectories[0])
     model_config = {"d_model": args.d_model, "ff_mult": args.ff_mult, "dropout": args.dropout, "c_hidden": args.c_hidden,
-                    "use_mb": args.use_mb, "decoder": args.decoder, "head_type": args.head, "input_flows": args.input_flows}
+                    "use_mb": args.use_mb}
     # 只用训练集拟合 C 的分档和先验、各边界的流量先验，再按分档建模型。
     # 末层置零 + 偏置 = 先验，初始输出就是边际分布。
     coder = TargetCoder(TokenLayout(schema))
@@ -247,6 +246,9 @@ def main(argv=None):
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     config["database"] = [str(Path(path).resolve()) for path in databases]
     config["output_dir"] = str(output_dir)
+    config["architecture"] = {"decoder": "step", "head": "mlp", "input_flows": True,
+                              "upstream_hops": UPSTREAM, "upstream_threshold": UPSTREAM_THRESHOLD,
+                              "upstream_sparsity": UPSTREAM_SPARSITY}
     config["split_method"] = "whole_simulation_seed" if args.collection_manifest else "within_trajectory_time"
     if args.collection_manifest:
         config["collection_manifest"] = str(args.collection_manifest.resolve())
@@ -294,6 +296,7 @@ def main(argv=None):
                       else evaluate_loss(model, loaders["validation"], objective, device))
         row = {"epoch": epoch, "train_loss": float(loss_sum / samples), "validation": validation,
                "seconds": time.perf_counter() - epoch_started}
+        row["upstream_gates"] = model.step_decoder.upstream_gate_values().detach().cpu().tolist()
         history.append(row)
         epochs_run = epoch
         if validation["loss"] < best_loss:
