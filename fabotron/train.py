@@ -23,6 +23,7 @@ from fabotron.loss import FabotronLoss, StateMetrics
 from fabotron.layout import TargetCoder, TokenLayout
 from fabotron.model.fabotron import Fabotron
 from fabotron.model.step_decoder_block import UPSTREAM
+from fabotron.model.temporal_attention import WINDOW
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,8 +161,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--collection-manifest", type=Path, required=True,
                         help="Complete collection manifest; hold out whole simulation seeds")
-    parser.add_argument("--history-len", type=int, default=8,
-                        help="Frames per window; train and in-training validation windows are this many frames apart")
+    parser.add_argument("--history-len", type=int, default=16,
+                        help="Frames per window (attention itself is a sliding window of 8; 16 lets the last frame "
+                             "see its full 15-frame context); train and in-training validation windows are this many "
+                             "frames apart")
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--group-layers", type=int, default=1, help="Stacked [spatial -> temporal] layers (N)")
     parser.add_argument("--step-layers", type=int, default=1, help="Stacked step blocks (M)")
@@ -240,6 +243,7 @@ def main(argv=None):
                                            "((step block -> step temporal causal) x step_layers, every frame)"),
                               "head": "linear", "c_range": model.c_range, "train_loss_frames": "all",
                               "eval_loss_frames": "last", "upstream_hops": UPSTREAM,
+                              "temporal_window": WINDOW, "context_frames": model.context_frames,
                               "upstream_l1": UPSTREAM_L1}
     config["split_method"] = "whole_simulation_seed"
     config["collection_manifest"] = str(args.collection_manifest.resolve())

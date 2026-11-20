@@ -9,9 +9,16 @@ W、Q、忙台数可由它算出，工步归属 / 路线 / 总台数是静态的
     heads.py     头：H、Z -> C / 流量 / 阶段的概率表（teacher forcing 用真实条件）
     sampling.py  抽样：概率表 -> 一份下一帧（lot 守恒）
 
-时间 attention 有因果 mask，第 t 帧的输出只看第 0..t 帧，所以每一帧都可以预测下一帧：
+时间 attention 是因果滑动窗口（每帧看自己 + 前 7 帧），所以每一帧都可以预测下一帧：
 训练时 ``forward(..., all_frames=True)`` 对每帧都给 logits（目标用 ``frame_targets``）；
-评估和 ``sample`` 只用最后一帧（与"8 帧历史预测下一帧"同口径）。
+评估和 ``sample`` 只用最后一帧。
+
+多步推理用 KV cache（每步只算新的一帧）：
+
+    h, z, cache = model.prefill(x_counts, x_features)          # 真实历史，至少 context_frames − 1 帧
+    for _ in range(horizon):
+        drawn = model.sample_next(h, z, 当前帧工步表, 当前帧 C)
+        h, z, cache = model.step(下一帧工步表, 下一帧组表, cache)
 
 C 的范围 R 和流量先验由训练集决定，所以先 ``TargetCoder.calibrate``，再用它构造模型：
 
@@ -26,6 +33,7 @@ from fabotron.layout import TargetCoder, TokenLayout
 from fabotron.model.backbone import FabotronBackbone
 from fabotron.model.heads import FabotronHeads
 from fabotron.model.sampling import sample_next
+from fabotron.model.temporal_attention import WINDOW
 
 
 class Fabotron(nn.Module):
@@ -101,6 +109,27 @@ class Fabotron(nn.Module):
         drawn = [sample_next(self.heads, h, z, steps0, c0, generator) for _ in range(samples)]
         return {key: torch.stack([d[key] for d in drawn]) for key in ("w1", "q1", "c1")}
 
+    # ---------- 多步推理：KV cache ----------
+    @property
+    def context_frames(self):
+        """最新帧间接看到的帧数；prefill 至少给 context_frames − 1 帧真实历史。"""
+        return self.backbone.context_frames
+
+    @torch.no_grad()
+    def prefill(self, x_counts, x_features):
+        """真实历史 -> 最后一帧的 (H, Z) 和缓存（见 FabotronBackbone.prefill）。"""
+        return self.backbone.prefill(x_counts, x_features)
+
+    @torch.no_grad()
+    def step(self, counts, features, cache):
+        """新的一帧 counts [B,S,K]、features [B,G,F] -> 这一帧的 (H, Z) 和新缓存。"""
+        return self.backbone.step(counts, features, cache)
+
+    @torch.no_grad()
+    def sample_next(self, h, z, steps0, c0, generator=None):
+        """从某一帧的 (H, Z) 抽一份下一帧；steps0 [B,S,K] 是这一帧的工步表，c0 = layout.equipment(这一帧组表)。"""
+        return sample_next(self.heads, h, z, steps0, c0, generator)
+
     def upstream_weights(self):
         return self.backbone.upstream_weights()
 
@@ -110,6 +139,10 @@ class Fabotron(nn.Module):
         state = checkpoint["model_state"]
         if not any(key.startswith("backbone.") for key in state):
             raise ValueError("Checkpoint predates the backbone/heads split; load it with the code from its training commit")
+        window = checkpoint.get("config", {}).get("architecture", {}).get("temporal_window")
+        if window != WINDOW:
+            raise ValueError(f"Checkpoint was trained with temporal window {window} (current code: sliding window "
+                             f"{WINDOW}); load it with the code from its training commit")
         coder = TargetCoder(TokenLayout(checkpoint["schema"]))
         coder.load_state_dict({key[len("coder."):]: value for key, value in state.items() if key.startswith("coder.")})
         if route_bias is None:

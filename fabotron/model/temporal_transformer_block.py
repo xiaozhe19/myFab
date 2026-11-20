@@ -4,6 +4,8 @@ from fabotron.model.temporal_attention import TemporalSelfAttention
 
 
 class TemporalTransformerBlock(nn.Module):
+    """pre-LN 时间层。attention 之外（LayerNorm、FFN）都是逐帧算的，所以 KV cache 只需要缓存 attention 的 K、V。"""
+
     def __init__(
         self,
         d_model,
@@ -32,14 +34,23 @@ class TemporalTransformerBlock(nn.Module):
         )
         self.dropout2 = nn.Dropout(dropout)
 
-    def forward(self, x):
-        normalized = self.norm1(x)
-        attended, weights = self.attention(normalized)
-
+    def _residual(self, x, attended):
         attended = self.out_proj(attended)
         x = x + self.dropout1(attended)
 
         transformed = self.ffn(self.norm2(x))
-        x = x + self.dropout2(transformed)
+        return x + self.dropout2(transformed)
 
-        return x, weights
+    def forward(self, x):
+        attended, weights = self.attention(self.norm1(x))
+        return self._residual(x, attended), weights
+
+    def prefill(self, x):
+        """完整序列 -> 输出、本层缓存（见 TemporalSelfAttention.prefill）。"""
+        attended, cache = self.attention.prefill(self.norm1(x))
+        return self._residual(x, attended), cache
+
+    def step(self, x, cache, pos):
+        """新的一帧 x [B,1,N,d]（帧号 pos）-> 输出、本层新缓存。"""
+        attended, cache = self.attention.step(self.norm1(x), cache, pos)
+        return self._residual(x, attended), cache

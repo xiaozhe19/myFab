@@ -48,19 +48,48 @@ class StepStream(nn.Module):
         weights = torch.cat([part.reshape(-1, part.shape[-1]) for part in cell_in], 0)
         return weights[self.cell_position]
 
-    def forward(self, h, steps, cell_in):
-        """h [B, T, G, d]（每帧的组向量），steps [B, T, S, K]（每帧的工步表）-> Z [B, T, S, d]。"""
-        frames = h.shape[:2]
+    def _initial(self, h, steps, cell_in):
+        """每帧的初始工步向量 [B, T, S, d] = H[所属组] + 工步身份 + 本步现状（逐帧，不跨帧）。"""
         u = self.cell_vectors(cell_in)                                           # [S, K, d]
         own = torch.einsum("btsk,skd->btsd", steps.float().log1p(), u)
-        z = (h[:, :, self.layout.step_group] + u.sum(1) + own).flatten(0, 1)
+        return h[:, :, self.layout.step_group] + u.sum(1) + own
+
+    def forward(self, h, steps, cell_in, cache=False):
+        """h [B, T, G, d]（每帧的组向量），steps [B, T, S, K]（每帧的工步表）-> Z [B, T, S, d]。
+
+        cache=True 时另返回各层工步时间层的缓存（最后 WINDOW−1 帧的 K、V），给 prefill 用。
+        """
+        frames = h.shape[:2]
+        z = self._initial(h, steps, cell_in).flatten(0, 1)
         h = h.flatten(0, 1)
+        caches = []
         for k, block in enumerate(self.blocks):
             z = block(z, h)
             if self.temporal is not None:
-                z, _ = self.temporal[k](z.unflatten(0, frames))
+                if cache:
+                    z, layer_cache = self.temporal[k].prefill(z.unflatten(0, frames))
+                    caches.append(layer_cache)
+                else:
+                    z, _ = self.temporal[k](z.unflatten(0, frames))
                 z = z.flatten(0, 1)
-        return z.unflatten(0, frames)
+        z = z.unflatten(0, frames)
+        return (z, caches) if cache else z
+
+    def step(self, h, steps, cell_in, caches, pos):
+        """新的一帧：h [B, 1, G, d]、steps [B, 1, S, K]（帧号 pos）-> Z [B, 1, S, d]、更新后的缓存。
+
+        Step 块只在本帧内交流（不用缓存）；工步时间层用缓存看前 WINDOW−1 帧。
+        """
+        z = self._initial(h, steps, cell_in)[:, 0]                               # [B, S, d]
+        h = h[:, 0]
+        new_caches = []
+        for k, block in enumerate(self.blocks):
+            z = block(z, h)
+            if self.temporal is not None:
+                z, layer_cache = self.temporal[k].step(z.unsqueeze(1), caches[k], pos)
+                z = z[:, 0]
+                new_caches.append(layer_cache)
+        return z.unsqueeze(1), new_caches
 
     def upstream_weights(self):
         """各层的上游距离权重 [层数, UPSTREAM]。"""
