@@ -51,11 +51,9 @@ class FabotronLoss(nn.Module):
             raise ValueError("Loss weights must be nonnegative and not all zero")
 
     def components(self, outputs, targets):
-        # C：所有 (组, 列) 的 CE 平均；每个档单独算，再按个数合并
-        c_sum = sum(F.cross_entropy(logits.reshape(-1, logits.shape[-1]), classes.reshape(-1), reduction="sum")
-                    for logits, classes in zip(outputs["c"], outputs["c_class"]))
-        c_count = sum(classes.numel() for classes in outputs["c_class"])
-        return {"C": c_sum / max(1, c_count),
+        # C：所有 (样本, 组, 列) 的 CE 平均；logits [N, G, 列数, 2R+1]
+        logits = outputs["c"]
+        return {"C": F.cross_entropy(logits.reshape(-1, logits.shape[-1]), outputs["c_class"].reshape(-1)),
                 "F": flow_nll(outputs["flow"], targets["flow_class"], targets["flow_cap"], targets["flow_active"]),
                 "P": stage_nll(outputs["stage"], targets["steps1"])}
 
@@ -68,8 +66,8 @@ class FabotronLoss(nn.Module):
 
     def configuration(self):
         return {"weights": dict(self.weights), "units": "nats",
-                "C": ("mean CE over (group, column); class = integer change within the group's tier "
-                      "(tier >= 1.25x the largest training change + 1); infeasible masked; larger changes clamp to the edge"),
+                "C": ("mean CE over (group, column); class = integer change in -R..R shared by all groups "
+                      "(R = largest calibrated tier); infeasible masked by capacity; larger changes clamp to the edge"),
                 "F": ("mean NLL over boundaries with available lots > 0; per-step outflow and per-product release, "
                       "128 classes (127 = >=127); outflow = min(wanted, on hand + inflow), so a full pass scores P(wanted >= available)"),
                 "P": "per-lot NLL of each step's next-frame stage composition"}

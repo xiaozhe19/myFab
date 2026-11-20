@@ -88,10 +88,11 @@ class TokenLayout(nn.Module):
         capacity = [[denominators[g][columns.index(name)] for name in C_TARGETS] for g in schema["group_ids"]]
         self.register_buffer("capacity", torch.tensor(capacity, dtype=torch.float32), persistent=False)
         self.max_capacity = [int(c) for c in self.capacity.max(0).values.tolist()]
-        self.total_tools_column = self.c_start + columns.index("total_tools")
         self.features = schema["group_features"]["shape"][1]
-        self.wip_scale = float(schema["normalization"]["W"])
-        self.queue_scale = float(schema["normalization"]["Q"])
+        # Token v3 的组动态特征：空闲、停机（占总台数的比例）+ 派工策略。
+        # 总台数是静态的（capacity），忙 = 总 − 空闲 − 停机，M/B 与停机台数重复，都不进 token。
+        policy = list(range(*slices["policy"]))
+        self.register_buffer("dynamic_columns", torch.tensor(self.c_columns + policy), persistent=False)
 
         # 路线链：每个产品的工步必须连续排列、route_index 递增
         rows, products, starts = schema["steps"], [], []
@@ -173,6 +174,15 @@ class TokenLayout(nn.Module):
         for k, (size, width) in enumerate(self.cell_buckets):
             result.append(flat[:, getattr(self, f"bucket_index_{k}")].reshape(*lead, size, width))
         return result
+
+    def group_tokens(self, counts: torch.Tensor, features: torch.Tensor) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Token v3：每个设备组一个 token = 本组各工步 × 各阶段的 lot 个数 + 空闲 / 停机 + 策略。
+
+        counts 工步表 [..., S, K]、features 组表 [..., G, F] ->
+        (每档一份本组格子个数 [..., 本档组数, 本档宽度]，组动态特征 [..., G, 2 + 策略数])。
+        W、Q 是格子之和，不单独给；工步属于哪组、路线顺序、总台数是静态的，在本 layout 里。
+        """
+        return self.bucket_cells(counts), features[..., self.dynamic_columns]
 
     def unbucket(self, parts: list[torch.Tensor], dim: int) -> torch.Tensor:
         """各档沿组维度的结果拼回原来的组顺序。"""

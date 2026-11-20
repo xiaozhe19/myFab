@@ -165,16 +165,31 @@ class TokenSequenceDataset(Dataset):
         self.trajectory_ids = list(range(len(trajectories))) if trajectory_ids is None else list(trajectory_ids)
         if len(self.trajectory_ids) != len(trajectories) or len(set(self.trajectory_ids)) != len(trajectories):
             raise ValueError("Each trajectory needs a unique evaluation ID")
-        self.samples, self.segments = [], []
+        self.segments = []
         for index, (start, stop) in enumerate(segments):
             if not 0 <= start < stop <= len(trajectories[index]):
                 raise ValueError("Invalid snapshot segment")
             count = stop - start - history_len
             if count <= 0:
                 raise ValueError(f"{trajectories[index].name}: split has {stop-start} snapshots; needs {history_len+1}")
-            self.samples.extend((index, first) for first in range(start, stop - history_len))
             self.segments.append({"trajectory": trajectories[index].name, "snapshot_start": start,
                                   "snapshot_stop_exclusive": stop, "samples": count})
+        self.set_window(1, 0)
+
+    def set_window(self, stride, offset=0):
+        """窗口每隔 stride 帧切一个，从各段起点后 offset 帧开始（0 ≤ offset < stride）。
+
+        默认 stride = 1：相邻窗口重叠 history_len 帧（每个窗口只预测最后一帧时用）。
+        每帧都预测下一帧时取 stride = history_len：窗口里第 1..H 帧都是目标，相邻窗口的目标不重叠；
+        每个 epoch 换一个 offset，同一帧就会轮流处在窗口的不同位置（看到不同长度的历史）。
+        """
+        if stride < 1 or not 0 <= offset < stride:
+            raise ValueError("Need stride >= 1 and 0 <= offset < stride")
+        self.stride, self.offset = stride, offset
+        self.samples = [(index, first)
+                        for index, segment in enumerate(self.segments)
+                        for first in range(segment["snapshot_start"] + offset,
+                                           segment["snapshot_stop_exclusive"] - self.history_len, stride)]
 
     def __len__(self):
         return len(self.samples)

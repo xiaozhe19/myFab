@@ -2,6 +2,8 @@
 
     z（每道工步）─► ① 看全部组：交叉 attention，query = 工步，key/value = 组的 h   （全局视野）
                ─► ② 看上游：本步 + 路线上游 UPSTREAM 跳（有向，只从上游指向下游）（马上会进来多少 lot）
+                    每个距离一个可学的权重 w∈(0,1)（全部工步共享），log w 加到 attention 分数上，
+                    相当于把该距离的 attention 权重乘 w 再归一化；训练、评估一样，不做硬截断
                ─► ③ 看同组：同一设备组的工步之间双向 attention                    （抢同一批设备）
                ─► FFN
 
@@ -11,8 +13,7 @@
 import torch
 from torch import nn
 
-UPSTREAM = 12
-UPSTREAM_THRESHOLD = 0.1
+UPSTREAM = 7                       # 上游跳数（11-20 训练学到第 8 跳起权重 ≤0.005，原为 12）
 STEP_BUCKETS = (2, 9, 36)          # 每组工步数的分档上界（最后一档到最大工步数）
 
 
@@ -26,24 +27,24 @@ class _Attention(nn.Module):
         self.v_proj = nn.Linear(d_model, d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-    def forward(self, x, memory, mask=None, log_gate=None):
+    def forward(self, x, memory, mask=None, log_weight=None):
         """x [..., Q, d]，memory [..., K, d]，mask [..., Q, K] 或可广播。"""
         q, k, v = self.q_proj(x), self.k_proj(memory), self.v_proj(memory)
         scores = q @ k.transpose(-2, -1) / (q.shape[-1] ** 0.5)
-        if log_gate is not None:
-            scores = scores + log_gate
+        if log_weight is not None:
+            scores = scores + log_weight
         if mask is not None:
             scores = scores.masked_fill(mask, float("-inf"))
         return self.out_proj(torch.softmax(scores, dim=-1) @ v)
 
-    def indexed(self, x, index, mask, log_gate):
+    def indexed(self, x, index, mask, log_weight):
         """每个工步先投影一次，再按上游索引取 K/V，避免对重复邻居重复投影。"""
         q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         zero = k.new_zeros(k.shape[0], 1, k.shape[-1])
         k = torch.cat([k, zero], 1)[:, index]
         v = torch.cat([v, zero], 1)[:, index]
         scores = (q.unsqueeze(2) * k).sum(-1) / (q.shape[-1] ** 0.5)
-        scores = (scores + log_gate).masked_fill(mask, float("-inf"))
+        scores = (scores + log_weight).masked_fill(mask, float("-inf"))
         output = (torch.softmax(scores, dim=-1).unsqueeze(-1) * v).sum(-2)
         return self.out_proj(output)
 
@@ -65,9 +66,8 @@ class _Attention(nn.Module):
 class StepDecoderBlock(nn.Module):
     def __init__(self, layout, d_model, ff_mult=4, dropout=0.1):
         super().__init__()
-        self.upstream_threshold = UPSTREAM_THRESHOLD
         # sigmoid(2) ≈ 0.88，初始时保留上游信息；自身始终保持权重 1。
-        self.upstream_gate_logits = nn.Parameter(torch.full((UPSTREAM,), 2.0))
+        self.upstream_weight_logits = nn.Parameter(torch.full((UPSTREAM,), 2.0))
         steps = layout.steps
         # ② 上游：第 0 列是自己，后面依次是上一步、上上步……；越过产品起点的指向补位行（steps）
         hops = [torch.arange(steps)]
@@ -114,9 +114,9 @@ class StepDecoderBlock(nn.Module):
     def group_index(self, k):
         return getattr(self, f"group_index_{k}")
 
-    def upstream_gate_values(self):
-        """共享的上游距离门控；自身不在此向量中。"""
-        return self.upstream_gate_logits.sigmoid()
+    def upstream_weights(self):
+        """共享的上游距离权重 [UPSTREAM]；自身不在此向量中（权重恒为 1）。"""
+        return self.upstream_weight_logits.sigmoid()
 
     def forward(self, z, h):
         """z [B,S,d]（工步），h [B,G,d]（组）-> [B,S,d]。"""
@@ -125,13 +125,9 @@ class StepDecoderBlock(nn.Module):
         z = z + self.dropout(self.cross(self.norm_cross(z), self.norm_memory(h)))
         # ② 看上游（含自己）：[B,S,1+UPSTREAM,d]
         x = self.norm_up(z)
-        gate = self.upstream_gate_values()
-        gate = torch.cat([gate.new_ones(1), gate])
-        log_gate = gate.clamp_min(1e-8).log()
-        mask = self.upstream_mask
-        if not self.training:
-            mask = mask | (gate < self.upstream_threshold)[None, :]
-        update = self.up.indexed(x, self.upstream, mask[None, :, :], log_gate)
+        weight = self.upstream_weights()
+        log_weight = torch.cat([weight.new_ones(1), weight]).clamp_min(1e-8).log()
+        update = self.up.indexed(x, self.upstream, self.upstream_mask[None, :, :], log_weight)
         z = z + self.dropout(update)
         # ③ 看同组：每档 [B, 组数, 宽度, d]，补位不看；再按 group_slot 取回每道工步
         x = self.norm_group(z)
