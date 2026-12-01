@@ -44,3 +44,16 @@ report-*
 experiments
 .codegraph
 .claude
+
+# Non-core: notes, analysis scripts and reports stay local.
+/TODO.md
+/analysis/
+/reports/
+
+# Backups and the superseded v1 collector.
+*.backup
+/fabotron/data_collection/collect.py
+/fabotron/data_collection/progress.py
+/fabotron/data_collection/__main__.py
+/fabotron/data_collection/collection_plan.json
+/fabotron/data_collection/collection_plan_160.json
