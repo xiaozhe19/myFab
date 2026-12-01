@@ -23,13 +23,24 @@ def split_counts(total, probs, generator=None):
     return torch.stack(parts, -1)
 
 
-def sample_next(heads, h, z, steps0, c0, generator=None):
-    """heads：FabotronHeads；h [N,G,d]、z [N,S,d]：主干最后一帧；steps0 [N,S,K]、c0 [N,G,列数]：当前帧。"""
+def tilt_flows(logits, tilt):
+    """流量修正：前 S 行（各工步）logits += tilt[工步] × 类别（想走的数），后 P 行（投料）不动。tilt [S]，0 = 不修正。"""
+    steps = tilt.shape[0]
+    classes = torch.arange(logits.shape[-1], device=logits.device, dtype=logits.dtype)
+    return torch.cat([logits[:, :steps] + tilt[:, None] * classes, logits[:, steps:]], 1)
+
+
+def sample_next(heads, h, z, steps0, c0, flow_tilt, generator=None):
+    """heads：FabotronHeads；h [N,G,d]、z [N,S,d]：主干最后一帧；steps0 [N,S,K]、c0 [N,G,列数]：当前帧。
+
+    flow_tilt：[S] 各工步的流量修正（见 ``tilt_flows``），必填；全 0 = 不修正。
+    """
     layout = heads.layout
     delta = draw(heads.c_logits(h, c0), generator) - heads.c_range
     c1 = heads.c_feasible(c0 + delta)
     h, z = heads.conditioned(h, z, c1 / layout.capacity)
-    wanted = draw(heads.flow_logits(h, z), generator).float()                   # [N, S+P]
+    flows = tilt_flows(heads.flow_logits(h, z), flow_tilt)                       # [N, S+P, 类别]
+    wanted = draw(flows, generator).float()                                     # [N, S+P]
     n0 = steps0.sum(-1)
     release = wanted[:, layout.steps:]
     out = layout.capped_flows(n0, wanted[:, :layout.steps], release)

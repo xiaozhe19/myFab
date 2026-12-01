@@ -13,7 +13,7 @@ W、Q、忙台数可由它算出，工步归属 / 路线 / 总台数是静态的
 训练时 ``forward(..., all_frames=True)`` 对每帧都给 logits（目标用 ``frame_targets``）；
 评估和 ``sample`` 只用最后一帧。
 
-多步推理用 KV cache（每步只算新的一帧）：
+多步推理用 KV cache（每步只算新的一帧；不偷看未来规则的完整滚动见 fabotron/rollout.py）：
 
     h, z, cache = model.prefill(x_counts, x_features)          # 真实历史，至少 context_frames − 1 帧
     for _ in range(horizon):
@@ -48,6 +48,10 @@ class Fabotron(nn.Module):
                                          group_layers=group_layers, step_layers=step_layers,
                                          step_temporal=step_temporal, route_bias=route_bias)
         self.heads = FabotronHeads(coder, d_model)
+        # 流量修正只用于抽样，不进 state_dict：旧 checkpoint 照常加载，训练和 loss 不受影响
+        # 新建的模型（训练）还没有校准值，为 0；加载 checkpoint 时必须明确给出
+        self.schema = schema
+        self.register_buffer("flow_tilt", torch.zeros(self.layout.steps), persistent=False)
 
     @property
     def amp(self):
@@ -91,12 +95,25 @@ class Fabotron(nn.Module):
         return self.heads(h, z, targets)
 
     # ---------- 抽样 ----------
+    def set_flow_tilt(self, delta):
+        """流量修正系数 {组名: δ}，抽样时 logits += δ × 想走的数（δ > 0 多走）；None = 不修正。
+
+        δ 由训练轨迹的长程闭环偏差校准而来，是某个 checkpoint 专用的，换模型要重新校准。
+        """
+        groups = self.schema["group_ids"]
+        if delta is None:
+            delta = dict.fromkeys(groups, 0.0)
+        if set(delta) != set(groups):
+            raise ValueError("flow tilt must cover exactly the model's tool groups")
+        by_group = torch.tensor([float(delta[g]) for g in groups], device=self.layout.step_group.device)
+        self.flow_tilt = by_group[self.layout.step_group]
+
     @torch.no_grad()
     def sample(self, x_counts, x_features, generator=None):
         """抽一份下一帧（整数工步表 + 组级 W、Q、C）。"""
         h, z = self.backbone(x_counts, x_features)
         return sample_next(self.heads, h, z, x_counts[:, -1].float(), self.layout.equipment(x_features[:, -1]),
-                           generator)
+                           self.flow_tilt, generator)
 
     @torch.no_grad()
     def sample_many(self, x_counts, x_features, samples=8, generator=None, encoded=None):
@@ -106,7 +123,7 @@ class Fabotron(nn.Module):
         """
         h, z = self.backbone(x_counts, x_features) if encoded is None else encoded
         steps0, c0 = x_counts[:, -1].float(), self.layout.equipment(x_features[:, -1])
-        drawn = [sample_next(self.heads, h, z, steps0, c0, generator) for _ in range(samples)]
+        drawn = [sample_next(self.heads, h, z, steps0, c0, self.flow_tilt, generator) for _ in range(samples)]
         return {key: torch.stack([d[key] for d in drawn]) for key in ("w1", "q1", "c1")}
 
     # ---------- 多步推理：KV cache ----------
@@ -128,14 +145,17 @@ class Fabotron(nn.Module):
     @torch.no_grad()
     def sample_next(self, h, z, steps0, c0, generator=None):
         """从某一帧的 (H, Z) 抽一份下一帧；steps0 [B,S,K] 是这一帧的工步表，c0 = layout.equipment(这一帧组表)。"""
-        return sample_next(self.heads, h, z, steps0, c0, generator)
+        return sample_next(self.heads, h, z, steps0, c0, self.flow_tilt, generator)
 
     def upstream_weights(self):
         return self.backbone.upstream_weights()
 
     @classmethod
-    def from_checkpoint(cls, checkpoint, route_bias=None):
-        """从 train.py 保存的 checkpoint 重建：先按保存的统计量建 coder，再建模型。"""
+    def from_checkpoint(cls, checkpoint, flow_tilt, route_bias=None):
+        """从 train.py 保存的 checkpoint 重建：先按保存的统计量建 coder，再建模型。
+
+        flow_tilt：必填，这个 checkpoint 校准好的 {组名: δ}；明确不修正（例如校准时）才传 None。
+        """
         state = checkpoint["model_state"]
         if not any(key.startswith("backbone.") for key in state):
             raise ValueError("Checkpoint predates the backbone/heads split; load it with the code from its training commit")
@@ -149,4 +169,5 @@ class Fabotron(nn.Module):
             route_bias = state.get("backbone.route_bias")
         model = cls(checkpoint["schema"], coder, **checkpoint["model_config"], route_bias=route_bias)
         model.load_state_dict(state)
+        model.set_flow_tilt(flow_tilt)
         return model
