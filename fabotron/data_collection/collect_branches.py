@@ -19,6 +19,8 @@
 实例名：根节点 ``B0..B3``；子节点 ``B2.C1``。训练节点必须覆盖全部 split，
 评估节点默认只在 test 种子上。``policy``：``fresh``（默认，每条分支独立的策略随机流）
 或 ``shared``（同一父实例下的副本共用一条策略随机流）。分叉时都会立即重抽权重。
+``mode``：该节点的策略模式（``policy_control.MODES``），默认 ``{"type": "hot"}``。
+``single_rule`` 不写 ``rule`` 时按种子轮换 VOCAB 里的 7 种规则，保证各规则出现次数均匀。
 
 manifest 兼容 ``common.training_manifest``：每个训练实例是一个 "策略"。
 
@@ -86,6 +88,8 @@ def load_plan(path: Path, output_dir: str | None = None) -> dict:
 def expand_tree(plan: dict) -> list[dict]:
     """分支树 -> 实例列表（父实例在前）。时间都是绝对分钟数。"""
 
+    from fabotron.data_collection.policy_control import parse_mode
+
     warm_end = plan["simulation"]["start_time"] + plan["simulation"]["warmup_days"] * DAY
     nodes, instances = {}, []
     for node in plan["tree"]:
@@ -99,6 +103,7 @@ def expand_tree(plan: dict) -> list[dict]:
             raise ValueError(f"{name}: duration and branches must be positive")
         if node.get("policy", "fresh") not in ("fresh", "shared"):
             raise ValueError(f"{name}: policy must be fresh or shared")
+        mode = parse_mode(node.get("mode"))
         is_eval = bool(node.get("eval", False))
         node_splits = list(node.get("splits", ["test"] if is_eval else SPLITS))
         if not set(node_splits) <= set(SPLITS):
@@ -119,6 +124,8 @@ def expand_tree(plan: dict) -> list[dict]:
             offset = float(at) * DAY
             if not 0 < offset < nodes[parent]["duration"]:
                 raise ValueError(f"{name}: fork day must lie inside {parent}")
+            if offset + duration > nodes[parent]["duration"]:
+                raise ValueError(f"{name}: must end no later than {parent} (a checkpoint can only be shortened)")
             if not set(node_splits) <= set(nodes[parent]["splits"]):
                 raise ValueError(f"{name}: splits must be a subset of the parent's")
             parents = [i for i in instances if i["node"] == parent]
@@ -135,7 +142,7 @@ def expand_tree(plan: dict) -> list[dict]:
                     "start": start, "end": start + duration, "eval": is_eval, "splits": node_splits,
                     "fab_tag": instance,
                     "policy_tag": instance if node.get("policy", "fresh") == "fresh" else f"{group}|{name}",
-                    "saves": [],
+                    "saves": [], "mode": mode,
                 })
     for instance in instances:
         instance["saves"] = sorted(set(instance["saves"]))
@@ -218,7 +225,8 @@ def prepare(plan: dict) -> dict:
                                   "contract": contract, "provenance": provenance})
     jobs, eval_jobs, warm = [], [], []
     for split in SPLITS:
-        for seed in plan["seed_splits"][split]:
+        for index, seed in enumerate(plan["seed_splits"][split]):
+            modes = job_modes(instances, index)                  # 每个 split 内各自轮换
             warm.append({"seed": seed, "key": warm_key(plan, seed, provenance)})
             for i in instances:
                 if split not in i["splits"]:
@@ -228,6 +236,7 @@ def prepare(plan: dict) -> dict:
                     "parent": None if i["parent"] is None else f"{i['parent']}_seed{seed}",
                     "start": i["start"], "end": i["end"], "saves": i["saves"],
                     "capture_start_minutes": i["start"], "fab_tag": i["fab_tag"], "policy_tag": i["policy_tag"],
+                    "mode": modes[i["id"]],
                     "strategy": {"id": i["id"], "policy": POLICY_NAME}, "status": "pending", "attempt": 0,
                 }
                 job["snapshots"] = job_contract(contract, job)["snapshots"]
@@ -242,6 +251,21 @@ def prepare(plan: dict) -> dict:
             "updated_at": now, "batch_fingerprint": fingerprint, "plan": plan, "contract": contract,
             "provenance": provenance, "warm": warm, "jobs": jobs, "eval_jobs": eval_jobs,
             "preflight_errors": []}
+
+
+def job_modes(instances: list[dict], seed_index: int) -> dict[str, dict]:
+    """一个种子下各实例的策略模式；没写 rule 的 single_rule 按种子轮换规则，同种子的实例错开。"""
+
+    from fabotron.data_collection.policy_control import VOCAB
+
+    modes, rotated = {}, 0
+    for i in instances:
+        mode = dict(i["mode"])
+        if mode["type"] == "single_rule" and mode.get("rule") is None:
+            mode["rule"] = VOCAB[(seed_index + 3 * rotated) % len(VOCAB)]
+            rotated += 1
+        modes[i["id"]] = mode
+    return modes
 
 
 def policy_row_ok(row) -> bool:
@@ -359,7 +383,7 @@ def _metadata(job: dict, plan: dict, contract: dict, provenance: dict, fingerpri
             "schema_id": contract["schema_id"], "model_sha256": provenance["model_sha256"],
             "capture_start_minutes": job["start"], "capture_end_minutes": job["end"],
             "instance": job["instance"], "parent": job["parent"], "fab_tag": job["fab_tag"],
-            "policy_tag": job["policy_tag"], "daily_metrics_enabled": contract["daily_metrics_enabled"],
+            "policy_tag": job["policy_tag"], "policy_mode": job["mode"], "daily_metrics_enabled": contract["daily_metrics_enabled"],
             "raw_event_logs_enabled": False, "steady_state_certified": False}
 
 
@@ -386,9 +410,7 @@ def branch_task(request: dict) -> dict:
         if engine.current_time < job["start"] or controller.next_time != job["start"]:
             raise ValueError("checkpoint time does not match the branch start")
         reseed_branch(engine, job["fab_tag"])
-        controller.activate(f"{job['seed']}|policy|{job['policy_tag']}", **plan.get("sampler", {}))
-        controller.weights.clear()  # 分叉时立即按新随机流重抽
-        controller.remaining.clear()
+        controller.activate(f"{job['seed']}|policy|{job['policy_tag']}", job["mode"], **plan.get("sampler", {}))
         retarget_end(engine, job["end"])
         stopper.set(job["saves"])
         storage = SQLiteStoragePlugin(database)

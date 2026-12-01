@@ -9,8 +9,14 @@
 3. 每个热门组持有一组 6 维权重（strategy.mixed.RULES），保持 1–3 天后重抽；
    新进入的组立即抽一组。没选中的组用 FIFO_SA。
 
+以上是 ``hot`` 模式。"哪些组热门"由排队决定，所以另有三种与状态无关的模式
+（每条分支固定一种，见 MODES / parse_mode）：
+- random_groups：每段随机抽 k ∈ 0..全部组数 个组，各抽一组权重，其余组 FIFO_SA；一段 1–10 天；
+- fab_wide：全厂所有组用同一组随机权重；一段 3–20 天；
+- single_rule：全厂全程一种规则（VOCAB 之一，含纯 FIFO_SA）。
+
 token 的策略槽为 VOCAB = ("FIFO_SA", *RULES)：没选中的组 one-hot 在 FIFO_SA，
-热门组为 (0, w...)。权重生成用独立的随机流，不消耗仿真的 CRN 流。
+选中的组为 (0, w...)。权重生成用独立的随机流，不消耗仿真的 CRN 流。
 """
 
 from __future__ import annotations
@@ -27,6 +33,30 @@ from strategy.mixed import RULES, MixedRule
 VOCAB = ("FIFO_SA", *RULES)
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "strategy" / "config" / "hot_groups_smt2020.json"
 _FIFO_SA = tuple(float(i == 0) for i in range(len(VOCAB)))
+# 模式 -> 默认的一段时长（控制更新次数，6 小时一次）。hot 的保持时长由 WeightSampler 管，single_rule 不换。
+MODES: dict[str, tuple[int, int] | None] = {
+    "hot": None, "random_groups": (4, 40), "fab_wide": (12, 80), "single_rule": None,
+}
+
+
+def parse_mode(mode: dict | None) -> dict:
+    """校验并补全模式配置：{"type", "hold_updates"（段时长）, "rule"（single_rule）}。None = hot。"""
+
+    mode = dict(mode or {"type": "hot"})
+    kind = mode.get("type")
+    if kind not in MODES:
+        raise ValueError(f"mode type must be one of {tuple(MODES)}, got {kind!r}")
+    allowed = {"type"} | ({"hold_updates"} if MODES[kind] else set()) | ({"rule"} if kind == "single_rule" else set())
+    if set(mode) - allowed:
+        raise ValueError(f"mode {kind}: unexpected keys {sorted(set(mode) - allowed)}")
+    if MODES[kind]:
+        low, high = mode.get("hold_updates", MODES[kind])
+        if type(low) is not int or type(high) is not int or not 1 <= low <= high:
+            raise ValueError(f"mode {kind}: hold_updates must be [low, high] with 1 <= low <= high")
+        mode["hold_updates"] = [low, high]
+    if mode.get("rule") is not None and mode["rule"] not in VOCAB:
+        raise ValueError(f"mode single_rule: rule must be one of {VOCAB}")
+    return mode
 
 
 def occupancy(step: RouteStepSpec, wafers: int) -> float:
@@ -127,7 +157,7 @@ class WeightSampler:
 
 
 class PolicyController(FabPlugin):
-    """每 6 小时更新 BD；激活后选热门组、维护权重，并写入 MixedRule。
+    """每 6 小时更新 BD；激活后按模式选组、维护权重，并写入 MixedRule。
 
     插件顺序必须在 TokenizerPlugin 之前：同一次时钟回调里先更新本窗口的
     权重，Tokenizer 随后记录的 token 才带着"下一窗口要执行的策略"。
@@ -151,6 +181,8 @@ class PolicyController(FabPlugin):
         self.tools = {g: max(1, spec.number_of_tools) for g, spec in model.tool_groups.items()}
         self.engine = None
         self.sampler: WeightSampler | None = None
+        self.mode = parse_mode(None)
+        self.segment_left = 0  # random_groups / fab_wide：当前这段还剩几次更新
         self.weights: dict[str, tuple[float, ...]] = {}
         self.remaining: dict[str, int] = {}
         self.log: list[dict[str, object]] = []
@@ -159,10 +191,16 @@ class PolicyController(FabPlugin):
     def bind_engine(self, engine) -> None:
         self.engine = engine
 
-    def activate(self, rng_seed: str, **sampler_options) -> None:
-        """从下一次控制更新起开始选组、抽权重。分支复制后调用。"""
+    def activate(self, rng_seed: str, mode: dict | None = None, **sampler_options) -> None:
+        """从下一次控制更新起按 ``mode`` 选组、抽权重。分支复制后调用，清掉父分支的权重。"""
 
+        self.mode = parse_mode(mode)
+        if self.mode["type"] == "single_rule" and self.mode.get("rule") is None:
+            raise ValueError("single_rule needs an explicit rule")
         self.sampler = WeightSampler(random.Random(rng_seed), **sampler_options)
+        self.segment_left = 0
+        self.weights.clear()
+        self.remaining.clear()
 
     # ------------------------------------------------------------ 时钟回调
 
@@ -190,6 +228,28 @@ class PolicyController(FabPlugin):
         self.selector.update_bd(self._qlc_hours())
         if self.sampler is None:
             return
+        kind = self.mode["type"]
+        if kind == "hot":
+            selected = self._update_hot()
+        elif kind == "single_rule":
+            rule = self.mode["rule"]
+            one_hot = tuple(float(r == rule) for r in RULES)
+            self.weights = {} if rule == "FIFO_SA" else {g: one_hot for g in self._all_groups()}
+            selected = list(self.weights)
+        else:
+            self._update_segment(kind)
+            selected = list(self.weights)
+        self.strategy.set_schedule(
+            [{"start_day": 0.0, "weights": {g: dict(zip(RULES, w)) for g, w in self.weights.items()}}]
+        )
+        self.log.append({"time": time, "hot": selected})
+
+    def _all_groups(self) -> list[str]:
+        return sorted(self.model.tool_groups)
+
+    def _update_hot(self) -> list[str]:
+        """hot：热门组各自持有权重，到期重抽；新进入的立即抽。"""
+
         hot = self.selector.select()
         for g in list(self.weights):
             if g not in hot:
@@ -200,10 +260,22 @@ class PolicyController(FabPlugin):
                 self.weights[g], self.remaining[g] = self.sampler.draw()
             else:
                 self.remaining[g] = left
-        self.strategy.set_schedule(
-            [{"start_day": 0.0, "weights": {g: dict(zip(RULES, w)) for g, w in self.weights.items()}}]
-        )
-        self.log.append({"time": time, "hot": hot})
+        return hot
+
+    def _update_segment(self, kind: str) -> None:
+        """random_groups / fab_wide：一段到期后整体重抽，选组不看当前状态。"""
+
+        self.segment_left -= 1
+        if self.segment_left > 0:
+            return
+        rng, groups = self.sampler.rng, self._all_groups()
+        self.segment_left = rng.randint(*self.mode["hold_updates"])
+        if kind == "random_groups":
+            chosen = sorted(rng.sample(groups, rng.randint(0, len(groups))))
+            self.weights = {g: self.sampler.draw()[0] for g in chosen}
+        else:
+            shared = self.sampler.draw()[0]
+            self.weights = {g: shared for g in groups}
 
     # ------------------------------------------------------- Tokenizer 接口
 

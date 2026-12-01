@@ -1,0 +1,211 @@
+{
+ "version": 3,
+ "model_database": "data/model/fab_model.sqlite",
+ "output_dir": "data/result/branches_v4_modes",
+ "warm_cache_dir": "data/result/warm_cache",
+ "hot_groups_config": "strategy/config/hot_groups_smt2020.json",
+ "simulation": {
+  "start_time": 0,
+  "warmup_days": 365
+ },
+ "seed_splits": {
+  "train": [
+   2026120100,
+   2026120101,
+   2026120102,
+   2026120103,
+   2026120104,
+   2026120105,
+   2026120106,
+   2026120107,
+   2026120108,
+   2026120109,
+   2026120110,
+   2026120111,
+   2026120112,
+   2026120113,
+   2026120114,
+   2026120115,
+   2026120116,
+   2026120117,
+   2026120118,
+   2026120119,
+   2026120120,
+   2026120121,
+   2026120122,
+   2026120123,
+   2026120124,
+   2026120125,
+   2026120126,
+   2026120127,
+   2026120128,
+   2026120129
+  ],
+  "validation": [
+   2026120130,
+   2026120131,
+   2026120132,
+   2026120133,
+   2026120134
+  ],
+  "test": [
+   2026120135,
+   2026120136,
+   2026120137,
+   2026120138,
+   2026120139,
+   2026120140,
+   2026120141,
+   2026120142,
+   2026120143,
+   2026120144,
+   2026120145,
+   2026120146,
+   2026120147,
+   2026120148,
+   2026120149,
+   2026120150,
+   2026120151,
+   2026120152,
+   2026120153,
+   2026120154
+  ]
+ },
+ "bd_lead_days": 7,
+ "tree": [
+  {
+   "name": "H",
+   "from": "warm",
+   "branches": 3,
+   "days": 240,
+   "mode": {
+    "type": "hot"
+   }
+  },
+  {
+   "name": "R",
+   "from": "warm",
+   "branches": 2,
+   "days": 240,
+   "mode": {
+    "type": "random_groups",
+    "hold_updates": [
+     4,
+     40
+    ]
+   }
+  },
+  {
+   "name": "W",
+   "from": "warm",
+   "branches": 1,
+   "days": 240,
+   "mode": {
+    "type": "fab_wide",
+    "hold_updates": [
+     12,
+     80
+    ]
+   }
+  },
+  {
+   "name": "S",
+   "from": "warm",
+   "branches": 1,
+   "days": 120,
+   "mode": {
+    "type": "single_rule"
+   }
+  },
+  {
+   "name": "RH",
+   "from": "H@120",
+   "branches": 1,
+   "days": 120,
+   "mode": {
+    "type": "random_groups",
+    "hold_updates": [
+     4,
+     40
+    ]
+   }
+  },
+  {
+   "name": "RW",
+   "from": "W@120",
+   "branches": 1,
+   "days": 120,
+   "mode": {
+    "type": "random_groups",
+    "hold_updates": [
+     4,
+     40
+    ]
+   }
+  },
+  {
+   "name": "WR",
+   "from": "R@120",
+   "branches": 1,
+   "days": 120,
+   "mode": {
+    "type": "fab_wide",
+    "hold_updates": [
+     12,
+     80
+    ]
+   }
+  },
+  {
+   "name": "SW",
+   "from": "W@120",
+   "branches": 1,
+   "days": 120,
+   "mode": {
+    "type": "single_rule"
+   }
+  },
+  {
+   "name": "E",
+   "from": "warm",
+   "branches": 16,
+   "hours": 72,
+   "eval": true,
+   "policy": "shared",
+   "mode": {
+    "type": "hot"
+   }
+  }
+ ],
+ "sampler": {
+  "mix": [
+   0.3333333333333333,
+   0.3333333333333333,
+   0.3333333333333334
+  ],
+  "hold_updates": [
+   4,
+   12
+  ],
+  "near_fifo_sa_noise": 0.2
+ },
+ "tokenizer": {
+  "sample_interval_minutes": 360,
+  "horizon_minutes": 360,
+  "processing_edges_minutes": [
+   30,
+   60,
+   120
+  ],
+  "downtime_ratio_edges": [
+   0.05,
+   0.1,
+   0.2
+  ],
+  "wip_scale": 100,
+  "queue_scale": 100
+ },
+ "workers": 40,
+ "daily_metrics_plugin": "fab.plugins.daily_metrics:DailyMetricsPlugin",
+ "keep_checkpoints": false
+}
