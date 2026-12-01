@@ -18,23 +18,25 @@ class SpatialQKV(nn.Module):
 
 
 class SpatialSelfAttention(nn.Module):
-    def __init__(self, input_dim, attention_dim):
+    def __init__(self, input_dim, attention_dim,heads=1):
         super().__init__()
 
         self.qkv = SpatialQKV(input_dim, attention_dim)
+        if attention_dim % heads != 0:
+            raise ValueError(f"attention_dim {attention_dim} must be divisible by heads {heads}")
 
-    def forward(self, x, route_bias = None,beta = 1):
-        q,k,v = self.qkv(x)
+        self.heads = heads
+
+    def forward(self, x):
+        q,k,v = (t.unflatten(-1,(self.heads,-1)).transpose(-2,-3) for t in self.qkv(x))
+
 
         scores = q @ k.transpose(-2,-1)
         scores = scores / (q.shape[-1] ** 0.5)
 
 
-        if route_bias is not None:
-            scores = scores + route_bias * beta
-
         weights = torch.softmax(scores, dim = -1)
 
-        output = weights @ v
+        output = (weights @ v).transpose(-2,-3).flatten(-2)
 
         return output, weights

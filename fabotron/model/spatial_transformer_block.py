@@ -1,7 +1,7 @@
 
 """
 一个空间Transformer层
-$$U=X+\operatorname{Dropout}\left(\operatorname{AttentionOut}(\operatorname{LN}_1(X),B)\right)$$
+$$U=X+\operatorname{Dropout}\left(\operatorname{AttentionOut}(\operatorname{LN}_1(X))\right)$$
 $$Y=U+\operatorname{Dropout}\left(\operatorname{FFN}(\operatorname{LN}_2(U))\right)$$
 """
 
@@ -11,11 +11,11 @@ from fabotron.model.spatial_attention import SpatialSelfAttention
 
 
 class SpatialTransformerBlock(nn.Module):
-    def __init__(self, d_model,ff_mult = 4, dropout= 0.1):
+    def __init__(self, d_model,ff_mult = 4, dropout= 0.1, heads=1):
         super().__init__()
 
         self.norm1 = nn.LayerNorm(d_model)
-        self.attention = SpatialSelfAttention(d_model,d_model)
+        self.attention = SpatialSelfAttention(d_model,d_model,heads=heads)
         self.out_proj = nn.Linear(d_model,d_model)
         self.dropout1 = nn.Dropout(dropout)
 
@@ -31,13 +31,9 @@ class SpatialTransformerBlock(nn.Module):
 
         self.dropout2 = nn.Dropout(dropout)
 
-    def forward(self, x, route_bias = None, beta = 1.0):
+    def forward(self, x):
         normalized = self.norm1(x)
-        attended, weights = self.attention(
-            normalized,
-            route_bias = route_bias,
-            beta = beta,
-        )
+        attended, weights = self.attention(normalized)
 
         attended = self.out_proj(attended)
         x = x + self.dropout1(attended)

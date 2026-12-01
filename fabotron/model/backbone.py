@@ -25,7 +25,7 @@ from fabotron.model.temporal_transformer_block import TemporalTransformerBlock
 
 class FabotronBackbone(nn.Module):
     def __init__(self, layout, d_model=64, ff_mult=4, dropout=0.1, group_layers=1, step_layers=1,
-                 step_temporal=False, route_bias=None):
+                 step_temporal=False, heads=1):
         super().__init__()
         if group_layers < 1:
             raise ValueError("group layers must be positive")
@@ -41,14 +41,13 @@ class FabotronBackbone(nn.Module):
         self.group_embedding = nn.Parameter(torch.zeros(layout.groups, d_model))
 
         # ---- [S → T] × N ----
-        self.spatial = nn.ModuleList(SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
+        self.spatial = nn.ModuleList(SpatialTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout, heads=heads)
                                      for _ in range(group_layers))
-        self.temporal = nn.ModuleList(TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
+        self.temporal = nn.ModuleList(TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout, heads=heads)
                                       for _ in range(group_layers))
-        self.register_buffer("route_bias", None if route_bias is None else route_bias.detach().clone())
         # step_temporal：每层 Step 块后加工步时间层（每道工步看自己的历史）
         self.step_stream = StepStream(layout, d_model, layers=step_layers, ff_mult=ff_mult, dropout=dropout,
-                                      temporal=step_temporal)
+                                      temporal=step_temporal, heads=heads)
 
     @property
     def context_frames(self):
@@ -70,7 +69,7 @@ class FabotronBackbone(nn.Module):
         """
         hidden = self.embed(x_counts, x_features)
         for spatial, temporal in zip(self.spatial, self.temporal):
-            hidden, _ = spatial(hidden, route_bias=self.route_bias)
+            hidden, _ = spatial(hidden)
             hidden, _ = temporal(hidden)
         return hidden
 
@@ -103,7 +102,7 @@ class FabotronBackbone(nn.Module):
             hidden = self.embed(x_counts, x_features)
             group = []
             for spatial, temporal in zip(self.spatial, self.temporal):
-                hidden, _ = spatial(hidden, route_bias=self.route_bias)
+                hidden, _ = spatial(hidden)
                 hidden, layer_cache = temporal.prefill(hidden)
                 group.append(layer_cache)
             z, step = self.step_stream(hidden, x_counts.float(), self.cell_in, cache=True)
@@ -118,7 +117,7 @@ class FabotronBackbone(nn.Module):
             hidden = self.embed(counts, features)
             group = []
             for spatial, temporal, layer_cache in zip(self.spatial, self.temporal, cache["group"]):
-                hidden, _ = spatial(hidden, route_bias=self.route_bias)
+                hidden, _ = spatial(hidden)
                 hidden, layer_cache = temporal.step(hidden, layer_cache, pos)
                 group.append(layer_cache)
             z, step = self.step_stream.step(hidden, counts.float(), self.cell_in, cache["step"], pos)

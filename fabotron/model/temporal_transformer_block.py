@@ -12,6 +12,7 @@ class TemporalTransformerBlock(nn.Module):
         ff_mult=4,
         dropout=0.1,
         rope_base=10000.0,
+        heads=1,
     ):
         super().__init__()
 
@@ -19,6 +20,7 @@ class TemporalTransformerBlock(nn.Module):
         self.attention = TemporalSelfAttention(
             d_model,
             rope_base=rope_base,
+            heads=heads,
         )
         self.out_proj = nn.Linear(d_model, d_model)
         self.dropout1 = nn.Dropout(dropout)

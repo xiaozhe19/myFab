@@ -1,12 +1,18 @@
 """训练目标（负对数似然）和评估指标。
 
-loss = λ_C·mean(各 (组, 列) C 的 CE) + λ_F·过线流量 NLL + λ_P·阶段的每 lot NLL
+loss = 下一帧的联合 NLL ÷ LOSS_SCALE，联合 NLL 按链式法则分解（teacher forcing）：
 
-单位都是 nats（自然对数）。
+    −log P(下一帧 | 历史) = −log P(C) − log P(F | C) − log P(P | C, F) = C + F + P
+
+C、F、P 都是"每帧所有项之和"（nats / 帧，对帧取平均），三者直接相加；不按各自的项数取平均，
+所以 1 个设备列、1 个流量边界、1 个 lot 的权重相同。
+（SMT2020 每帧约 212 个 C 项、880 个流量项、2260 个 lot。）
+
+- C：所有 (组, 列) 的 CE 之和。
 - F：流量头给每个边界一个"想走的数"F̃ 的分布，实际出流 = min(F̃, 可走数)。
   真实出流 < 可走数 -> −log p(出流)；真实出流 = 可走数（可走的全部走完）-> −log P(F̃ ≥ 可走数)。
-  可走数 = 0 时出流必为 0、不计入；对其余边界取平均。
-- P：每道工步下一帧 lot 在各阶段的分布，−Σ_格子 lot 数 × log 预测比例，再除以总 lot 数。
+  可走数 = 0 时出流必为 0、不计入；对其余边界求和。
+- P：每道工步下一帧 lot 在各阶段的分布，−Σ_格子 lot 数 × log 预测比例（省略与参数无关的多项系数）。
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ import torch.nn.functional as F
 from torch import nn
 
 PARTS = ("C", "F", "P")
+LOSS_SCALE = 1000.0                # 联合 NLL 约 3000 nats/帧，除以常数使 loss 在 3 左右（梯度裁剪、L1 的量级不变）
 
 
 def flow_nll(logits, flow_class, flow_cap, active, *, total=False):
@@ -33,10 +40,11 @@ def flow_nll(logits, flow_class, flow_cap, active, *, total=False):
     return (nll, count) if total else nll / count.clamp(min=1)
 
 
-def stage_nll(logits, steps1):
-    """阶段的每 lot NLL：logits、steps1 都是 [B, S, K]。"""
+def stage_nll(logits, steps1, *, total=False):
+    """阶段的 NLL：logits、steps1 都是 [B, S, K]。默认每 lot 平均；total=True 返回 (总和, lot 数)。"""
     nll = -(steps1 * logits.log_softmax(-1)).sum()
-    return nll / steps1.sum().clamp(min=1)
+    count = steps1.sum()
+    return (nll, count) if total else nll / count.clamp(min=1)
 
 
 class FabotronLoss(nn.Module):
@@ -51,26 +59,31 @@ class FabotronLoss(nn.Module):
             raise ValueError("Loss weights must be nonnegative and not all zero")
 
     def components(self, outputs, targets):
-        # C：所有 (样本, 组, 列) 的 CE 平均；logits [N, G, 列数, 2R+1]
+        """各部分的 NLL，单位 nats / 帧（每帧求和，对 N 帧取平均）。C 的 logits [N, G, 列数, 2R+1]。"""
         logits = outputs["c"]
-        return {"C": F.cross_entropy(logits.reshape(-1, logits.shape[-1]), outputs["c_class"].reshape(-1)),
-                "F": flow_nll(outputs["flow"], targets["flow_class"], targets["flow_cap"], targets["flow_active"]),
-                "P": stage_nll(outputs["stage"], targets["steps1"])}
+        frames = logits.shape[0]
+        c = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), outputs["c_class"].reshape(-1), reduction="sum")
+        flow, _ = flow_nll(outputs["flow"], targets["flow_class"], targets["flow_cap"], targets["flow_active"], total=True)
+        stage, _ = stage_nll(outputs["stage"], targets["steps1"], total=True)
+        return {"C": c / frames, "F": flow / frames, "P": stage / frames}
 
     def combine(self, parts):
-        return sum(self.weights[name] * parts[name] for name in PARTS)
+        """联合 NLL ÷ LOSS_SCALE（权重默认都是 1；改权重就不再是联合似然）。"""
+        return sum(self.weights[name] * parts[name] for name in PARTS) / LOSS_SCALE
 
     def forward(self, outputs, targets):
         parts = self.components(outputs, targets)
         return self.combine(parts), parts
 
     def configuration(self):
-        return {"weights": dict(self.weights), "units": "nats",
-                "C": ("mean CE over (group, column); class = integer change in -R..R shared by all groups "
+        return {"weights": dict(self.weights), "units": "nats per frame", "scale": LOSS_SCALE,
+                "loss": "joint NLL per frame (C + F + P) / scale; each part is summed over the frame, averaged over frames",
+                "C": ("sum of CE over (group, column); class = integer change in -R..R shared by all groups "
                       "(R = largest calibrated tier); infeasible masked by capacity; larger changes clamp to the edge"),
-                "F": ("mean NLL over boundaries with available lots > 0; per-step outflow and per-product release, "
+                "F": ("sum of NLL over boundaries with available lots > 0; per-step outflow and per-product release, "
                       "128 classes (127 = >=127); outflow = min(wanted, on hand + inflow), so a full pass scores P(wanted >= available)"),
-                "P": "per-lot NLL of each step's next-frame stage composition"}
+                "P": ("sum over lots of the NLL of each step's next-frame stage composition "
+                      "(multinomial coefficient omitted)")}
 
 
 # ---------------- 分布指标（离散分布，保留给旧分析脚本和测试） ----------------

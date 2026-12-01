@@ -21,14 +21,14 @@ from fabotron.model.temporal_transformer_block import TemporalTransformerBlock
 
 
 class StepStream(nn.Module):
-    def __init__(self, layout, d_model, layers=1, ff_mult=4, dropout=0.1, temporal=False):
+    def __init__(self, layout, d_model, layers=1, ff_mult=4, dropout=0.1, temporal=False, heads=1):
         super().__init__()
         if layers < 1:
             raise ValueError("step layers must be positive")
         self.layout = layout
-        self.blocks = nn.ModuleList(StepDecoderBlock(layout, d_model, ff_mult=ff_mult, dropout=dropout)
+        self.blocks = nn.ModuleList(StepDecoderBlock(layout, d_model, ff_mult=ff_mult, dropout=dropout, heads=heads)
                                     for _ in range(layers))
-        self.temporal = (nn.ModuleList(TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout)
+        self.temporal = (nn.ModuleList(TemporalTransformerBlock(d_model, ff_mult=ff_mult, dropout=dropout, heads=heads)
                                        for _ in range(layers)) if temporal else None)
         # cell_in 按格子数分档存放（每档 [组数, 宽度, d]）。摊平拼接后，格子 (s, k) 的向量在第几行：
         steps, stages = layout.steps, layout.stages

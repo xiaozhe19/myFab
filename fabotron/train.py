@@ -31,12 +31,13 @@ HK_TIME = timezone(timedelta(hours=8))
 EVAL_INTERVAL = 10   # 每 10 个 epoch 做一次完整抽样评估（其余 epoch 只算验证 loss）
 UPSTREAM_L1 = 0.001                # 上游距离权重的 L1（权重为正，即平均值）
 # 固定的训练设置（不做成命令行参数）
-MODEL_DATABASE = ROOT / "data/model/fab_model.sqlite"   # 路线偏置（route bias）从这里建
+MODEL_DATABASE = ROOT / "data/model/fab_model.sqlite"   # 核对模型库与采集数据的 schema 一致
 FF_MULT = 4
 WEIGHT_DECAY = 1e-4
 GRAD_CLIP = 1.0
 LR_FACTOR, LR_PATIENCE = 0.25, 2   # ReduceLROnPlateau：验证 loss 连续 2 个 epoch 不降 -> lr × 0.25
 THREADS = 2
+FINAL_EVAL_STRIDE = 8              # 最终 val / test 评估每 8 帧一个窗口（相邻窗口大多重复）
 
 
 def to_device(batch, device):
@@ -124,10 +125,9 @@ def evaluate(model, loader, objective, device, trajectories, persistence=False, 
     return result
 
 
-def build_bias(model_database, trajectory):
+def check_model_database(model_database, trajectory):
     from fab.model.sqlite_loader import load_fab_model_from_sqlite
     from fab.plugins.tokenizer_core import TokenizerConfig, ToolGroupTokenizer
-    from fabotron.model.route_bias import build_route_bias
 
     schema = trajectory.schema
     model = load_fab_model_from_sqlite(model_database)
@@ -143,7 +143,6 @@ def build_bias(model_database, trajectory):
     tokenizer = ToolGroupTokenizer(model, config, recipe_by_step=recipe_mapping)
     if tokenizer.schema_id != trajectory.schema_id:
         raise ValueError("Model database and snapshot schema differ; supply the matching model database")
-    return build_route_bias(model, schema["group_ids"])
 
 
 def source_hashes():
@@ -168,6 +167,7 @@ def parse_args(argv=None):
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--group-layers", type=int, default=1, help="Stacked [spatial -> temporal] layers (N)")
     parser.add_argument("--step-layers", type=int, default=1, help="Stacked step blocks (M)")
+    parser.add_argument("--heads", type=int, default=1, help="Attention heads (d-model is split across them)")
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=12)
@@ -177,10 +177,13 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--max-snapshots", type=int, help="Prefix per run, for short smoke checks")
     args = parser.parse_args(argv)
-    if min(args.history_len, args.batch_size, args.epochs, args.patience, args.group_layers, args.step_layers) < 1:
-        parser.error("History length, batch size, epochs, patience and layers must be positive")
+    if min(args.history_len, args.batch_size, args.epochs, args.patience, args.group_layers, args.step_layers,
+           args.heads) < 1:
+        parser.error("History length, batch size, epochs, patience, layers and heads must be positive")
     if args.d_model < 2 or args.d_model % 2:
         parser.error("d-model must be a positive even number for RoPE")
+    if args.d_model % args.heads or (args.d_model // args.heads) % 2:
+        parser.error("d-model / heads must be an even integer for RoPE")
     if not 0 <= args.dropout < 1 or args.lr <= 0:
         parser.error("Invalid dropout or learning rate")
     return args
@@ -209,7 +212,7 @@ def main(argv=None):
     trajectories, datasets = load_collection_datasets(args.collection_manifest, args.history_len, args.max_snapshots)
     databases = [trajectory.database for trajectory in trajectories]
     schema = trajectories[0].schema
-    objective = FabotronLoss()                                   # C、F、P 权重都是 1
+    objective = FabotronLoss({"C": 4.0, "F": 1.0, "P": 0.4})                                   # 加权 NLL；history 里 C/F/P 仍是未加权值
     generator = torch.Generator().manual_seed(args.seed)
     loaders = {
         name: DataLoader(dataset, batch_size=args.batch_size, shuffle=name == "train", num_workers=0,
@@ -217,14 +220,15 @@ def main(argv=None):
         for name, dataset in datasets.items()
     }
     print("Sequences: " + ", ".join(f"{name}={len(dataset)}" for name, dataset in datasets.items()), flush=True)
-    bias = build_bias(MODEL_DATABASE, trajectories[0])
+    check_model_database(MODEL_DATABASE, trajectories[0])
     model_config = {"d_model": args.d_model, "ff_mult": FF_MULT, "dropout": args.dropout,
-                    "group_layers": args.group_layers, "step_layers": args.step_layers, "step_temporal": True}
+                    "group_layers": args.group_layers, "step_layers": args.step_layers, "step_temporal": True,
+                    "heads": args.heads}
     # 只用训练集拟合 C 的范围和先验、流量先验，再建模型。头的权重置零 + 偏置 = 先验，初始输出就是边际分布。
     coder = TargetCoder(TokenLayout(schema))
     calibration = coder.calibrate(datasets["train"])
     print("C tiers (column -> {R: groups}): " + json.dumps(calibration["C"]["groups_per_tier"]), flush=True)
-    model = Fabotron(schema, coder, **model_config, route_bias=bias)
+    model = Fabotron(schema, coder, **model_config)
     model.init_from_coder()
     model = model.to(device)
     model.amp = device.type == "cuda"                            # 主干 bf16（头、loss、抽样仍 fp32）
@@ -236,7 +240,8 @@ def main(argv=None):
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     config.update({"model_database": str(MODEL_DATABASE), "ff_mult": FF_MULT, "weight_decay": WEIGHT_DECAY,
                    "grad_clip": GRAD_CLIP, "lr_factor": LR_FACTOR, "lr_patience": LR_PATIENCE, "threads": THREADS,
-                   "train_stride": args.history_len, "val_stride": args.history_len, "amp": model.amp})
+                   "train_stride": args.history_len, "val_stride": args.history_len,
+                   "final_eval_stride": FINAL_EVAL_STRIDE, "amp": model.amp})
     config["database"] = [str(Path(path).resolve()) for path in databases]
     config["output_dir"] = str(output_dir)
     config["architecture"] = {"backbone": ("(S -> T causal) x group_layers -> step stream "
@@ -259,7 +264,7 @@ def main(argv=None):
     }
     write_json(output_dir / "config.json", manifest)
     # 训练中的验证（早停 / 调 lr / 每 EVAL_INTERVAL 轮的完整评估）只取每 history_len 帧一个窗口、固定起点；
-    # stride 1 时相邻窗口重叠 history_len−1 帧，几乎是重复计算。选定模型后的 val/test 评估用全部窗口。
+    # stride 1 时相邻窗口重叠 history_len−1 帧，几乎是重复计算。选定模型后的 val/test 评估每 FINAL_EVAL_STRIDE 帧一个窗口。
     datasets["validation"].set_window(args.history_len, 0)
     baseline_validation = evaluate(model, loaders["validation"], objective, device, trajectories, persistence=True)
     initial_validation = evaluate(model, loaders["validation"], objective, device, trajectories)
@@ -317,7 +322,8 @@ def main(argv=None):
             break
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     model.load_state_dict(checkpoint["model_state"])
-    datasets["validation"].set_window(1, 0)
+    for name in ("validation", "test"):                           # 最终评估
+        datasets[name].set_window(FINAL_EVAL_STRIDE, 0)
     baseline_validation = evaluate(model, loaders["validation"], objective, device, trajectories, persistence=True)
     selected_validation = evaluate(model, loaders["validation"], objective, device, trajectories)
     selected_test = evaluate(model, loaders["test"], objective, device, trajectories)

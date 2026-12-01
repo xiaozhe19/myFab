@@ -38,7 +38,7 @@ from fabotron.model.temporal_attention import WINDOW
 
 class Fabotron(nn.Module):
     def __init__(self, schema, coder, d_model=64, ff_mult=4, dropout=0.1, group_layers=1, step_layers=1,
-                 step_temporal=False, route_bias=None):
+                 step_temporal=False, heads=1):
         super().__init__()
         if not bool(coder.calibrated):
             raise ValueError("calibrate the TargetCoder before building the model (C range comes from data)")
@@ -46,7 +46,7 @@ class Fabotron(nn.Module):
         # 先主干后头：参数的创建顺序（随机初始化）和注册顺序都与拆分前一致
         self.backbone = FabotronBackbone(self.layout, d_model, ff_mult=ff_mult, dropout=dropout,
                                          group_layers=group_layers, step_layers=step_layers,
-                                         step_temporal=step_temporal, route_bias=route_bias)
+                                         step_temporal=step_temporal, heads=heads)
         self.heads = FabotronHeads(coder, d_model)
         # 流量修正只用于抽样，不进 state_dict：旧 checkpoint 照常加载，训练和 loss 不受影响
         # 新建的模型（训练）还没有校准值，为 0；加载 checkpoint 时必须明确给出
@@ -151,7 +151,7 @@ class Fabotron(nn.Module):
         return self.backbone.upstream_weights()
 
     @classmethod
-    def from_checkpoint(cls, checkpoint, flow_tilt, route_bias=None):
+    def from_checkpoint(cls, checkpoint, flow_tilt):
         """从 train.py 保存的 checkpoint 重建：先按保存的统计量建 coder，再建模型。
 
         flow_tilt：必填，这个 checkpoint 校准好的 {组名: δ}；明确不修正（例如校准时）才传 None。
@@ -163,11 +163,11 @@ class Fabotron(nn.Module):
         if window != WINDOW:
             raise ValueError(f"Checkpoint was trained with temporal window {window} (current code: sliding window "
                              f"{WINDOW}); load it with the code from its training commit")
+        if "backbone.route_bias" in state:
+            raise ValueError("Checkpoint was trained with route_bias (removed); load it with the code from its training commit")
         coder = TargetCoder(TokenLayout(checkpoint["schema"]))
         coder.load_state_dict({key[len("coder."):]: value for key, value in state.items() if key.startswith("coder.")})
-        if route_bias is None:
-            route_bias = state.get("backbone.route_bias")
-        model = cls(checkpoint["schema"], coder, **checkpoint["model_config"], route_bias=route_bias)
+        model = cls(checkpoint["schema"], coder, **checkpoint["model_config"])
         model.load_state_dict(state)
         model.set_flow_tilt(flow_tilt)
         return model
