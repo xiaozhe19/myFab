@@ -1,124 +1,118 @@
 # myFab
 
-**基于 SMT2020 的晶圆厂离散事件仿真器（DES）：比较派工与投料策略，并用仿真数据训练 WIP 预测模型 Fabotron。**
+**A discrete-event simulator (DES) of a semiconductor wafer fab, used to compare dispatching policies and to train Fabotron, a learned simulator that runs in batches on a GPU to speed up simulation.**
 
-工厂按 SMT2020 HVLM 数据集构建：1443 台设备、106 个设备组，包含多产品重入路线、组批、setup、PM、故障、返工和 CQT。
+The fab is built from the HVLM dataset of the public benchmark [SMT2020](https://doi.org/10.1109/TSM.2020.3001933): 1443 tools in 106 tool groups, with multi-product re-entrant routes, batching, setups, preventive maintenance (PM), breakdowns, rework and CQT (critical queue time) constraints.
 
-| 部分 | 内容 | 主要结果 |
+| Question | Approach | Result |
 |---|---|---|
-| **仿真引擎** `fab/` | 事件、设备、组批、停机、投料结算 | 四类 Lot 平均周期与论文参考值偏差均小于 2% |
-| **策略** `strategy/` | 派工规则与投料方式，可任意组合 | 考虑当前 setup 的 FIFO：周期与 WIP 下降约 4%；CR：平均周期相近，普通 Lot 准时率 99.9%（FIFO 91.3%） |
-| **Fabotron** `fabotron/` | 预测下一帧设备组状态的分布 | 6 小时 WIP MAE 2.88 Lot，持续性基线 5.90 |
+| Can the simulator be trusted? | Compared with the SMT2020 paper and the AutoSched reference reports | Mean cycle time within 2% for all four lot types; WIP −1.0%, throughput −0.04% |
+| Which dispatching rule is best? | 6 rules switched in from the same steady-state snapshot, 4 paired seeds, common random numbers | FIFO_SA cuts cycle time and WIP by 2.4%; CR reaches 99.5% on-time delivery at the cost of 3.5% longer cycle time; EDD/SPT/SRPT drive the fab out of steady state |
+| Can a learned model approximate the simulator? | Probabilistic forecasting model trained on branched simulation trajectories from 55 seeds | 6-hour WIP error is 52% of the persistence baseline; clearly beats an MLP and a generic transformer of the same parameter count |
 
-## 架构
+## 1. Simulator
 
 ```text
-SMT2020 工作簿 → SQLite 模型库 → FabModel
-                                    ↓
-            FabEngine（事件队列：到达、装载、加工、卸载、PM、故障、投料）
-              ↑ 派工决策          ↑ 投料触发
-         Strategy（BaseRule）   ReleasePolicy
-                                    ↓
-             插件：指标、CQT、事件日志、SQLite、Tokenizer
-                                    ↓
-               分支树采集 → 快照序列 → Fabotron
+SMT2020 workbook → SQLite model database → FabModel
+                                              ↓
+          FabEngine (event queue: arrival, load, process, unload, PM, breakdown, release)
+            ↑ dispatching decisions      ↑ release triggers
+       Strategy (BaseRule)            ReleasePolicy
+                                              ↓
+              Plugins: metrics, CQT, event log, SQLite, Tokenizer
 ```
 
-- **派工**：`strategy/base_rule.py` 是公共底座，按"优先级 → setup 时长 → `rank_key`"排序，并负责 Super Hot 设备预留、setup avoidance 和组批。`fifo / edd / spt / srpt / cr` 各自只覆盖 `rank_key`；`mixed.py` 按设备组做加权混合。
-- **投料**：`strategy/release/` 中的 ReleasePolicy 声明自己关心的触发事件，引擎在派工后的结算点统一交给它处理，新增拉式投料（如 CONWIP）不需要改引擎。现有 `PushRelease` 和 `FixedIntervalRelease`。
-- **CQT**：只做测量，由插件统计违规；派工不感知 CQT，与 AutoSched 的默认做法一致。
+- **Dispatching**: `strategy/base_rule.py` is the shared base. It sorts by "priority → setup time → `rank_key`" and handles tool reservation for Super Hot lots, setup avoidance and batching. `fifo / edd / spt / srpt / cr` only override `rank_key`; `mixed.py` supports weighted mixtures of several rules per tool group.
+- **Release**: each ReleasePolicy in `strategy/release/` declares the events it reacts to, and the engine calls it back on them, so new release policies need no engine changes.
+- **Common random numbers (CRN)**: every lot and every tool has its own random stream. Switching the dispatching rule does not change the random numbers a given entity draws, so rule comparisons are not mixed with random noise.
+- **Snapshots and branching**: the engine can save a snapshot at any time and continue from it under a different policy; the state is identical before and after the switch. Both the rule comparison and Fabotron data collection use this to avoid repeating the warm-up.
+- **Speed**: about 1.5 s per simulated day under PyPy (steady-state WIP of about 2200 lots). The two main optimizations (merged load events, an idle-group cache for dispatching) give bit-identical results.
 
-## SMT2020 基线一致性校验
+### Validation
 
-使用 SMT2020 的 **HVLM（dataset 1）** 模型，将 myFab 的 SMT2020 基线（推式投料 + FIFO）与 [SMT2020 论文](https://doi.org/10.1109/TSM.2020.3001933)电子附录 Table AI-2 比较。周期从 Lot 放行算到完工，表中为各类型完工 Lot 的平均周期：
+FIFO, warmed up for 1 year from an empty fab, statistics over the following ~1.8 years (days 425–1095), 4 seeds. Compared with Table AI-2 in the electronic appendix of the SMT2020 paper (20 replications, 1-year warm-up, 1-year statistics):
 
-| Lot 类型 | 论文参考（天） | myFab（天） | 相对偏差 |
+| Lot type | Paper (days) | myFab (days) | Deviation |
 |---|---:|---:|---:|
-| Regular Lot 3 | 51.21 | 51.14 | −0.13% |
-| Regular Lot 4 | 28.38 | 27.93 | −1.60% |
-| Hot Lot 3 | 31.73 | 32.33 | +1.90% |
-| Hot Lot 4 | 18.46 | 18.70 | +1.31% |
+| Regular Lot 3 | 51.21 | 51.10 | −0.2% |
+| Regular Lot 4 | 28.38 | 28.01 | −1.3% |
+| Hot Lot 3 | 31.73 | 32.26 | +1.7% |
+| Hot Lot 4 | 18.46 | 18.70 | +1.3% |
 
-论文附录报告的是 20 次重复的均值，预热 1 年后统计 1 年；myFab 用 4 个种子，均从空厂运行 480 天，统计第 240–480 天。两者的起始状态和观察窗口不完全相同，因此这是**基线输出一致性检验**，不是同条件下的逐次复现，也不能当作整个模拟器的统一准确率。
+Against the AutoSched reference reports shipped with SMT2020: mean WIP 2242 vs 2265 lots (−1.0%), throughput 57.19 vs 57.21 lots/day.
 
-与 SMT2020 随附的单次 AutoSched 参考报表比较：平均 WIP 为 2241 对 2265 Lot（−1.07%），完工量为 56.85 对约 57.21 Lot/天（−0.63%）。该报表的观察窗口约 3 年，只作为辅助对照。
+Known gap: hot-lot on-time delivery is 83.7%, versus about 90% in the paper. Diagnosis shows that hot lots change setups differently in the two simulators, but how AutoSched computes its statistics cannot be verified.
 
-已知偏差：
+## 2. Dispatching rule comparison
 
-- **Hot Lot 准时率偏低**：Hot Lot 3 / 4 的准时率为 83.3% / 84.6%，低于论文的 90.8% / 89.5%。诊断发现两边 Hot Lot 的换型时间不同，但 AutoSched 的 Lot 级换型统计口径尚未核实。
-- **部分设备组的换型行为未完全对齐**：DE_BE_13 / 66 使用 setup 矩阵，myFab 在这两组上的换型行为介于 AutoSched 的两种可能解释之间，未完全对齐。
+All rules share the same dispatching base and differ only in the last sorting level. FIFO_SA has the same sort key as FIFO, but computes setup time from the tool's **current** setup, so it prefers to group lots with the same setup.
 
-## 派工规则对比
+**Experiment design**: for each seed, warm up with FIFO for 365 days and save a snapshot, then switch from that snapshot to each rule and run 730 days. The first 60 days after the switch are discarded as transition; statistics cover days 425–1095. 4 seeds; within a seed, releases and all entity random numbers are identical, so comparisons are paired by seed. Code: `experiments/rule_comparison_d365_20261204/`.
 
-在相同的推式投料和公共派工机制下，比较 FIFO、EDD、SPT、SRPT 和 CR。FIFO SA 是 FIFO 的变体，按设备当前 setup 计算换型时间。各规则只差派工排序的最后一层（`rank_key`）；FIFO SA 与 FIFO 的 `rank_key` 相同，只差 setup 的计法。
+The FIFO row shows absolute values; the other rows show the mean paired difference relative to FIFO. `*` means the 95% confidence interval (t distribution, 3 degrees of freedom) excludes 0.
 
-每种规则跑 4 个种子，同一种子下各规则的投料序列相同。每次都从空厂运行 480 天，统计第 240–480 天完工的 Lot。
+| Rule | Regular 3 cycle time | Regular 4 cycle time | Regular-lot on-time | Throughput | Mean WIP | CQT violations / lot | WIP trend |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FIFO | 51.1 d | 28.0 d | 94.1% | 57.2 lots/day | 2242 | 4.27 | stable |
+| FIFO_SA | −2.4%\* | −2.5%\* | 97.7% | +0.2% | −2.4%\* | −0.5% | stable |
+| CR | +3.5%\* | +4.2%\* | 99.5%\* | +0.2% | +3.7%\* | −9.3%\* | stable |
+| EDD | +15.2%\* | +12.9%\* | 21.1%\* | −1.3%\* | +14.1%\* | −29.5%\* | +0.7 lots/day |
+| SRPT | +39.3%\* | −24.9%\* | 50.7%\* | −1.5%\* | +16.2%\* | −16.4%\* | +0.8 lots/day |
+| SPT | +49.2%\* | +27.4%\* | 4.0%\* | −2.8%\* | +40.6%\* | +0.6% | +1.3 lots/day |
 
-下表中 FIFO 行为绝对值，其余行为相对 FIFO 的同种子配对差均值。`*` 表示 95% t 置信区间（自由度 3）不含 0。普通 Lot 准时率按 Regular Lot 3 和 4 合并计算。
+- **FIFO_SA**: fewer setup changes; cycle time and WIP both drop significantly, by about 2.4%, with unchanged throughput.
+- **CR**: pulls lots that are behind their due date forward, raising regular-lot on-time delivery from 94% to 99.5% with the smallest seed-to-seed variation; the cost is 3–4% higher mean cycle time and WIP.
+- **EDD / SRPT / SPT**: throughput falls below the release rate and WIP keeps rising, so there is **no steady state**, and Little's law does not hold (λW is 1–3% below L). Their cycle time and WIP therefore depend on the length of the observation window; the numbers in the table only show that they are worse, not steady-state values. SRPT shortens Regular 4 cycle time by 25% at the cost of 39% longer Regular 3 cycle time, a trade-off between product routes.
+- **Hot / Super Hot lots**: already first in the top priority level, so their cycle time changes by mostly within ±5% across rules.
 
-| 规则 | Regular 3 周期 | Regular 4 周期 | 普通 Lot 准时率 | 产出 | 平均 WIP | CQT 违规 / Lot |
-|---|---:|---:|---:|---:|---:|---:|
-| FIFO | 51.1 天 | 27.9 天 | 91.3% | 56.9 Lot/天 | 2241 | 4.18 |
-| FIFO SA | −4.6%\* | −4.0%\* | 99.1% | ±0.0% | −4.3%\* | −2.5% |
-| CR | +2.2% | +2.0% | 99.9% | +0.6% | +2.1% | −10.3% |
-| EDD | +12.2%\* | +9.1%\* | 21.5%\* | −1.6%\* | +10.9%\* | −29.6%\* |
-| SRPT | +30.9%\* | −25.2%\* | 50.9%\* | −1.3%\* | +10.9%\* | −16.7%\* |
-| SPT | +36.0%\* | +17.5%\* | 11.0%\* | −3.9%\* | +29.1%\* | −3.0% |
+## 3. Fabotron: a learned simulator
 
-- **FIFO SA**：优先加工与设备当前 setup 相同的 Lot，换型减少，周期和 WIP 都显著下降约 4%。它偏离了 AutoSched 按名义换型时间（STIME）排序的做法，属于改进候选，不是基线复现。
-- **CR**：平均周期与 FIFO 无显著差异，准时率却达到 99.9%，种子间波动也最小。它不改变整体速度，只把落后于交期的 Lot 提前。
-- **EDD / SPT / SRPT**：普通 Lot 的周期和 WIP 都变差。交期大约落在 FIFO 周期分布的 P90 附近，所以周期整体变长约 10%，准时率就会大幅下降。SRPT 缩短了 Regular Lot 4 的周期，代价是 Regular Lot 3 变长，体现了不同产品路线之间的取舍。
-- **Hot Lot / Super Hot Lot**：在各规则下的变化多在 ±5% 以内，因为它们在第一层优先级中已经排在最前，`rank_key` 很少起作用。
+**Motivation**: a DES runs one trajectory at a time, while policy screening and reinforcement learning need a lot of trial and error. Fabotron learns "current fab state + dispatching policy of each tool group → probability distribution of the state 6 hours later", and can be rolled out frame by frame, in batches, on a GPU as an approximate simulator.
 
-局限：
+**Input**: one frame every 6 hours, the last 16 frames. Each frame contains:
+- the number of lots in each processing stage at each of the 926 route steps;
+- for each of the 106 tool groups, the number of idle and down tools and the current dispatching policy (mixture weights over several rules).
 
-- **种子少**：只有 4 个种子，FIFO 准时率在种子间波动较大（83.5%–97.3%），FIFO SA 与 CR 在准时率上的优势还不显著。
-- **只统计窗口内完工的 Lot**：窗口末尚未完工的 Lot 没有计入。
-- **稳态未逐一确认**：240 天预热不能保证每种规则都已进入稳态，产出偏低的规则尤其可能仍在持续积压。
+**Architecture**:
+- Tool-group level: attention across groups (fab-wide exchange within a frame) → causal temporal attention (sliding window of 8 frames).
+- Step level: each step reads from its tool group and outputs flows along the route.
+- Inference uses a KV cache, so each step only computes the new frame.
 
-## 仿真速度
+**Output**: probability distributions for all groups, trained on a joint negative log-likelihood of:
 
-使用 SMT2020 基线从空厂运行 120 天，统计第 60–120 天的稳态段（平均 WIP 约 1890 Lot，每仿真日约 5.9 万个事件），在 Windows 笔记本上测得：
+- the change in idle and down tool counts of each tool group;
+- the number of lots crossing each step boundary, and the release count of each product;
+- the distribution of lots over stages within each step.
 
-| 解释器 | 秒/仿真日 | 微秒/事件 | 内存峰值 |
-|---|---:|---:|---:|
-| CPython 3.11 | 2.59 | — | 约 58 MB |
-| PyPy 3.12 | 约 1.3 | 21.5 | 约 135 MB |
+When sampling, lots are moved according to the flows, so the total number of lots in the fab is conserved.
 
-CPython 的数值为加入空闲组缓存后的结果（加入前为 2.97 秒/仿真日、49.8 微秒/事件）；PyPy 为加入缓存前的结果。
+**Data**: 55 simulation seeds (30 train / 5 validation / 20 test). Each seed is warmed up for 365 days, then several 120–240-day trajectories are branched from the snapshot. Dispatching policies are generated at random in four ways (change only busy tool groups, change a random subset of groups, one fab-wide mixture, one fab-wide single rule), so the model sees a wide variety of policies.
 
-主要优化：
+### Results (test set, 20 seeds not used in training)
 
-- **合并装载事件**：事件调用次数减少约 40%。
-- **派工空闲组缓存**：Implant 等设备组被 setup avoidance 挡住后会长时间空闲，而策略原本在每次决策时都要重新评估这些组。现在只要输入不变，就直接跳过评估。`decide` 的耗时占比从 45% 降到 30%。
+Single-step (6-hour) prediction, compared with two control models with the same number of interaction parameters (about 930k), the same input encoding and the same output heads:
 
-两项优化前后的结果指纹逐位一致。
+| | Fabotron | Generic spatio-temporal transformer | MLP (own group history only) | Persistence baseline |
+|---|---:|---:|---:|---:|
+| WIP MAE (lots/group) | **2.99** | 3.68 | 5.22 | 5.77 |
+| WIP CRPS | **1.92** | 2.36 | 3.39 | 5.77 |
+| WIP 90% interval coverage | 0.912 | 0.915 | 0.909 | — |
 
-## Fabotron
+Multi-step rollout (only the initial state and the policy are given; everything after that is generated by the model), bias of total fab WIP (about 2230 lots):
 
-Fabotron 学习的是"当前工厂状态 + 各设备组派工策略 → 下一帧（6 小时后）状态的分布"，目标是作为可在 GPU 上批量运行的近似仿真器，用于策略粗筛和后续强化学习。
+| Rollout days | 7 | 30 | 116 | 236 |
+|---|---:|---:|---:|---:|
+| Fabotron | +4 | +20 | +134 | +257 |
+| Generic transformer | +14 | +80 | +344 | +731 |
+| MLP | +74 | +384 | +1077 | +2148 |
 
-- **输入**：每帧 106 个设备组 token，内容是组内各工步、各阶段的 Lot 数，空闲与停机，以及该组的派工策略。
-- **主干**：组间 attention → 因果时间 attention（滑动窗口 8 帧）→ 工步流。推理使用 KV cache，每步只计算新的一帧。
-- **输出**：设备状态变化、工步间流量和阶段的概率分布。抽样时按流量更新工步 Lot 数，保证 Lot 守恒。
-- **数据**：每个种子预热 365 天一次，再从检查点分出多条 240 天轨迹，热门设备组使用随机混合规则。
+- The single-step gap comes mainly from flow prediction; the MLP is only slightly better than persistence, showing that interaction between groups is the main source of information.
+- The architectural advantage grows over long rollouts: at 236 days, Fabotron's CRPS on total WIP is about 1/3 of the transformer's.
+- All three models drift by the same mechanism: releases are essentially correct, but exits are slightly too low, and the error accumulates.
 
-测试集为 5 个未参与训练的仿真种子（20 条轨迹），6 小时单步预测，106 组平均（2026-11 版本）：
+## Usage
 
-| 量 | 模型 MAE | 持续性基线 MAE | 90% 区间覆盖率 |
-|---|---:|---:|---:|
-| WIP（Lot） | 2.88 | 5.90 | 0.919 |
-| 排队（Lot） | 2.15 | 4.10 | 0.851 |
-
-局限：
-
-- 多步滚动的误差尚未给出：现有评估回放了真实轨迹的派工策略，其中含有未来排队的间接信息，12 小时以后的数字可能偏乐观。
-- 排队的区间偏窄；同一种子的多条轨迹起点相同，20 条轨迹更接近 5 个独立单位。
-- 只在同一座厂、同一种策略生成方式上测试；架构迭代期间参考过测试结果的可能性没有排除。
-
-## 使用
-
-仿真需要 NumPy 和 openpyxl；Fabotron 训练另需 PyTorch。
+The simulator needs NumPy and openpyxl; Fabotron training also needs PyTorch.
 
 ```bash
 git clone https://github.com/xiaozhe19/myFab.git
@@ -126,54 +120,51 @@ cd myFab
 python -m pip install -r requirements.txt
 ```
 
-**1. 导入工厂模型**（自行准备 SMT2020 HVLM 工作簿，时间单位为分钟）：
+**1. Import the fab model** (bring your own SMT2020 HVLM workbook; time unit is minutes):
 
 ```bash
 python -m fab.importer --input "path/to/SMT_2020_Model_Data_-_HVLM.xlsx" --database data/model/fab_model.sqlite --end-time 86400 --release-interval 30 --warmup-time 36000
 ```
 
-**2. 运行仿真**。`--strategy` 可以写 `SMT2020`、`FIFO`，或 `module:Class`；构造参数放在 JSON 文件里，通过 `--strategy-params` 传入：
+**2. Run a simulation**. `--strategy` accepts `SMT2020`, `FIFO`, or `module:Class`:
 
 ```bash
 python -m fab.run_model --strategy SMT2020 --order-seed 2026061700
 python -m fab.run_model --strategy strategy.cr:CRRule --order-seed 2026061700
 ```
 
-在 Python 中组合派工与投料：
-
-```python
-from strategy.edd import EDDRule
-from strategy.release import FixedIntervalRelease
-
-strategy = EDDRule(release=FixedIntervalRelease())
-```
-
-**3. 采集数据并训练 Fabotron**：
+**3. Rule comparison** (warm-up, branching, paired analysis):
 
 ```bash
-python -m fabotron.data_collection.collect_branches --plan fabotron/data_collection/collection_plan_v3.json --dry-run
-python -m fabotron.data_collection.collect_branches --plan fabotron/data_collection/collection_plan_v3.json --workers 4
-python -m fabotron.train --collection-manifest data/result/branches_v3_40seed/manifest.json
+python -m experiments.rule_comparison_d365_20261204.run_all 24 4
+python -m experiments.rule_comparison_d365_20261204.analyze --cut 60
 ```
 
-**解释器**：仿真和采集推荐 PyPy 3.12（v8.0.1），比 CPython 快约 1.7–2 倍，结果逐位相同；导入工作簿和训练使用 CPython 3.11+。预热检查点（pickle）只能由同一解释器读取。
+**4. Collect data and train Fabotron**:
 
-## 代码布局
+```bash
+python -m fabotron.data_collection.collect_branches --plan fabotron/data_collection/collection_plan_v4_modes.json --workers 4
+python -m fabotron.train --collection-manifest data/result/branches_v4_modes/manifest.json --d-model 128 --heads 4 --batch-size 8 --epochs 50
+```
 
-| 路径 | 职责 |
+The control models have their own entry point with otherwise identical arguments: `python -m fabotron.baselines.train --backbone mlp|transformer ...`.
+
+**Interpreters**: PyPy 3.12 is recommended for simulation and data collection; it is about 2× faster than CPython with bit-identical results. Use CPython 3.11+ for workbook import and training. Snapshots (pickle) can only be read by the same interpreter that wrote them.
+
+## Code layout
+
+| Path | Responsibility |
 |---|---|
-| `fab/engine/` | DES 事件、加工、组批、停机与投料结算 |
-| `fab/model/`、`fab/importer/` | 工厂模型构造与 SMT2020 工作簿导入 |
-| `fab/strategy.py` | 策略与 ReleasePolicy 接口 |
-| `fab/plugins/` | 指标、事件日志、SQLite 与 Tokenizer 插件 |
-| `strategy/` | 派工规则与投料方式 |
-| `fabotron/data_collection/` | 分支树数据采集 |
-| `fabotron/model/`、`fabotron/train.py` | 预测模型与训练 |
+| `fab/engine/` | DES events, processing, batching, downtime and release settlement |
+| `fab/model/`, `fab/importer/` | Fab model construction and SMT2020 workbook import |
+| `fab/strategy.py` | Strategy and ReleasePolicy interfaces |
+| `fab/plugins/` | Metrics, event log, SQLite and Tokenizer plugins |
+| `strategy/` | Dispatching rules and release policies |
+| `experiments/` | Experiment scripts such as the rule comparison |
+| `fabotron/data_collection/` | Snapshot-branching data collection |
+| `fabotron/model/`, `fabotron/train.py` | Forecasting model and training |
+| `fabotron/baselines/` | MLP and generic transformer control models |
 
-## 限制
-
-- 只在 SMT2020 HVLM 上校验过，其他数据集和真实工厂的准确性未经验证。
-- 工作簿、模型库、仿真结果、实验脚本和测试不随仓库发布，上面的数字来自本地实验。
-- 这是学习与研究项目，没有接入真实生产数据，也不提供生产调度保证。
+This is a learning and research project and uses no real production data. The workbook, model database, simulation results and training artifacts are not included in the repository; the numbers above come from experiments run locally and on an HPC cluster.
 
 Created by [xiaozhe19](https://github.com/xiaozhe19)
