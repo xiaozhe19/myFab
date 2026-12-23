@@ -5,3 +5,5 @@ openpyxl>=3.1
 Pillow>=12.0
 # Fabotron 训练（只跑仿真可不装）
 torch>=2.10
+# 强化学习环境 gym/（只跑仿真可不装）
+gymnasium>=1.4

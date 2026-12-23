@@ -1,0 +1,10 @@
+{
+  "Litho_FE_98": {"FIFO": 0.077, "EDD": 0.022, "CR": 0.013, "SPT": 0.014, "SRPT": 0.013, "SETUP": 0.86},
+  "Dielectric_FE_29": {"FIFO": 0.873, "EDD": 0.013, "CR": 0.013, "SPT": 0.014, "SRPT": 0.013, "SETUP": 0.073},
+  "WE_FE_8": {"FIFO": 0.02, "EDD": 0.927, "CR": 0.011, "SPT": 0.014, "SRPT": 0.013, "SETUP": 0.016},
+  "Litho_FE_111": {"FIFO": 0.017, "EDD": 0.931, "CR": 0.012, "SPT": 0.014, "SRPT": 0.012, "SETUP": 0.014},
+  "Dielectric_FE_112": {"FIFO": 0.015, "EDD": 0.009, "CR": 0.94, "SPT": 0.01, "SRPT": 0.012, "SETUP": 0.015},
+  "Dielectric_BE_60": {"FIFO": 0.016, "EDD": 0.94, "CR": 0.011, "SPT": 0.008, "SRPT": 0.012, "SETUP": 0.013},
+  "Diffusion_FE_126": {"FIFO": 0.024, "EDD": 0.017, "CR": 0.904, "SPT": 0.016, "SRPT": 0.016, "SETUP": 0.023},
+  "DE_FE_1": {"FIFO": 0.058, "EDD": 0.012, "CR": 0.017, "SPT": 0.016, "SRPT": 0.019, "SETUP": 0.876}
+}
