@@ -97,6 +97,47 @@ class Actor(nn.Module):
         return self.env_action((switch.probs > 0.5).float(), mixture.mean)
 
 
+class Fixed16Actor(Actor):
+    """V3: Gumbel top-k 无放回抽样。内部 gate 存有序组号，环境只见 0/1。"""
+
+    count = 16
+
+    def weights_count(self, gate):
+        mask = self.bias.new_zeros(*gate.shape[:-1], len(self.group))
+        return mask.scatter_(-1, gate, 1.)
+
+    def env_action(self, gate, weights):
+        return self.weights_count(gate), weights
+
+    def log_prob(self, dists, gate, weights):
+        # Plackett-Luce: 第 j 次的分母排除前 j-1 个组。
+        # 与 V2 一样逐项裁剪，每项为选组条件概率 × 该组权重密度。
+        switch, mixture = dists
+        logits = switch.logits
+        ranks = torch.arange(self.count, device=gate.device).expand_as(gate)
+        order = torch.full_like(logits, self.count, dtype=torch.long).scatter_(-1, gate, ranks)
+        excluded = order.unsqueeze(-2) < ranks.unsqueeze(-1)
+        normalizer = logits.unsqueeze(-2).masked_fill(excluded, -torch.inf).logsumexp(-1)
+        terms = (logits + mixture.log_prob(weights)).gather(-1, gate) - normalizer
+        return torch.zeros_like(logits).scatter_(-1, gate, terms)
+
+    @torch.no_grad()
+    def act(self, h):
+        dists = self(h)
+        logits = dists[0].logits
+        noise = -torch.empty_like(logits).exponential_().log()
+        gate = (logits + noise).topk(self.count, sorted=True).indices
+        weights = dists[1].sample().clamp(min=1e-6)
+        weights = weights / weights.sum(-1, keepdim=True)
+        return gate, weights, self.log_prob(dists, gate, weights)
+
+    @torch.no_grad()
+    def best(self, h):
+        switch, mixture = self(h)
+        gate = switch.logits.argsort(descending=True, stable=True)[..., :self.count]
+        return self.env_action(gate, mixture.mean)
+
+
 class Critic(nn.Module):
     """V(s)：从这个状态起，之后折扣奖励之和的估计。不与 actor 共享参数。"""
 

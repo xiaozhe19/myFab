@@ -32,7 +32,7 @@ def main() -> None:
     policies = {"A": fixed_table(env, {}), "B": fixed_table(env, TABLE_B)}
     for name, file in (("before", "start.pt"), ("after", "last.pt")):
         saved = torch.load(args.run / file, map_location="cpu", weights_only=True)
-        actor = make_actor(saved["args"].get("residual", False), env).to(env.device)
+        actor = make_actor(saved["args"].get("residual", False), env, v3=saved["args"].get("v3", False)).to(env.device)
         actor.load_state_dict(saved["actor"])
         policies[name] = actor.sampled         # 抽样版
         policies[f"{name}_best"] = actor.best  # 确定版

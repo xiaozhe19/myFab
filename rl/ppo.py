@@ -26,7 +26,7 @@ class PPOConfig:
 def compute_advantage(rewards: torch.Tensor, values: torch.Tensor, gamma: float, lam: float):
     """rewards [T,N]、values [T+1,N] -> (advantage, critic 的目标)，都是 [T,N]。
 
-    values 最后一行是这批数据之后那个状态的 V。工厂没有终点，不管是一批取完还是一局到天数，都用它接上后面的回报。
+    values 最后一行是末端状态的 V。连续任务用它接续，有限目标由调用方填零。
     """
 
     advantage = torch.zeros_like(rewards)
@@ -43,7 +43,7 @@ class PPO:
         self.actor_optimizer = torch.optim.Adam(actor.parameters(), config.actor_lr)
         self.critic_optimizer = torch.optim.Adam(critic.parameters(), config.critic_lr)
 
-    def update(self, h, gate, weights, old_log_prob, advantage, target) -> dict[str, float]:
+    def update(self, h, gate, weights, old_log_prob, advantage, target, *, value_scale=None) -> dict[str, float]:
         """第 0 维都是样本（每个工厂的每次决策一个）。advantage [M]，old_log_prob [M,组]。"""
 
         c = self.config
@@ -53,7 +53,10 @@ class PPO:
         actor_updates = 0
         for _ in range(c.epochs):
             for i in torch.randperm(len(h), device=h.device).split(c.minibatch):
-                critic_loss = (self.critic(h[i]) - target[i]).pow(2).mean()
+                estimate = self.critic(h[i])
+                if value_scale is not None:
+                    estimate = estimate * value_scale[i]
+                critic_loss = (estimate - target[i]).pow(2).mean()
                 self._step(self.critic, self.critic_optimizer, critic_loss)
                 if stopped:
                     continue
