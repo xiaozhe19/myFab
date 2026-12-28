@@ -44,7 +44,7 @@ def choose(history, model, actor):
     return action
 
 
-def run(args, checkpoint, mode, model, actor, lock):
+def run(args, checkpoint, mode, model, actor, lock, policy=None):
     name = f"{mode}_{checkpoint.stem}"
     with subprocess.Popen([args.pypy, "-B", "-m", "gym.worker"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, encoding="utf-8") as worker:
@@ -62,7 +62,10 @@ def run(args, checkpoint, mode, model, actor, lock):
             for day in range(args.days):
                 if day % HOLD_DAYS == 0:
                     with lock:
-                        table = choose(history, model, actor) if mode == "V3" else (TABLE_B if mode == "B" else {})
+                        if policy is not None:
+                            table = policy(history)
+                        else:
+                            table = choose(history, model, actor) if mode == "V3" else (TABLE_B if mode == "B" else {})
                     actions.append(table)
                     expected = np.zeros((106, 7))
                     for g, group in enumerate(schema["group_ids"]):

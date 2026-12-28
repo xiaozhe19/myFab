@@ -34,6 +34,7 @@ report-*
 
 # HPC (Atlas/Vanda) upload scripts and profiling tools stay local.
 /fabotron/data_collection/hpc/
+*.pbs
 /perf_tools/
 *.zip
 

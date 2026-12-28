@@ -1,4 +1,4 @@
-"""Summarize paired DES runs by checkpoint. Intervals are descriptive with only four starts."""
+"""Summarize paired DES runs by checkpoint using two-sided 95% Student t intervals."""
 from pathlib import Path
 import json
 import math
@@ -26,8 +26,13 @@ def summarize(src):
     data = {}
     for f in sorted(src.glob("*_fifo*.json")):
         x = json.loads(f.read_text(encoding="utf-8"))
-        data.setdefault(x["checkpoint"], {})[x["mode"]] = x
-    assert len(data) == 4
+        group = data.setdefault(x["checkpoint"], {})
+        assert x["mode"] not in group, f"duplicate trajectory: {f}"
+        group[x["mode"]] = x
+    n = len(data)
+    critical = {4: 3.182446, 20: 2.093024}[n]  # df = n - 1
+    assert len({g["A"]["initial"] for g in data.values()}) == n
+    assert {len(x["days"]) for g in data.values() for x in g.values()} == {725}
     for group in data.values():
         assert set(group) == {"V3", "A", "B"}
         assert len({x["initial"] for x in group.values()}) == 1
@@ -37,8 +42,8 @@ def summarize(src):
         for daily in zip(*(x["days"] for x in group.values())):
             assert len({d["released"] for d in daily}) == 1
     horizon = min(len(x["days"]) for a in data.values() for x in a.values())
-    report = {"through_day":horizon,"starts":list(data),"windows":{}}
-    for begin,end in [(60,120),(60,365),(365,725),(60,725),(665,725)]:
+    report = {"through_day":horizon,"starts":list(data),"n":n,"windows":{}}
+    for begin,end in [(60,120),(60,365),(365,725),(60,725),(665,725),(0,725)]:
         if horizon < end:
             continue
         scores = {m:[kpi(a[m]["days"][begin:end]) for a in data.values()] for m in ("A","B","V3")}
@@ -48,7 +53,8 @@ def summarize(src):
             delta = {}
             for k in means[m]:
                 diff = [x[k]-y[k] for x,y in zip(scores["V3"],scores[m])]
-                delta[k] = dict(mean=st.mean(diff), half95=3.182446*st.stdev(diff)/2, paired=diff)
+                delta[k] = dict(mean=st.mean(diff), half95=critical*st.stdev(diff)/math.sqrt(n),
+                                below_zero=sum(d < 0 for d in diff), paired=diff)
             comparisons[m] = delta
         report["windows"][f"{begin}-{end}"] = dict(means=means, per_start=scores, V3_minus=comparisons)
         print(begin,end,[(m,round(s["wip"],2)) for m,s in means.items()], comparisons["B"]["wip"])
