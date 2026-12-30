@@ -15,7 +15,7 @@ from rl.policy import Fixed16Actor
 
 RUNS = Path("data/rl/runs")
 S0 = RUNS / "ppo_v3_2m/last.pt"
-SPLIT = Path("experiments/rule_comparison_d365_20261204/states")
+SPLIT = Path("data/rl/states")  # python -m gym.warmup 的输出
 
 
 def calibrate(src):
@@ -83,7 +83,8 @@ def main():
     if args.fresh:
         files = [SPLIT / f"fifo_{s}_d365.pkl" for s in range(2026122536,2026122556)]
     else:
-        files = sorted(Path("../des20_77b4c5e").glob(f"part*/{SPLIT}/fifo_*_d365.pkl"))
+        files = sorted(Path("../des20_77b4c5e").glob(
+            "part*/experiments/rule_comparison_d365_20261204/states/fifo_*_d365.pkl"))  # 当时代码快照里的旧路径
         assert [f.name for f in files] == [f"fifo_{s}_d365.pkl" for s in range(2026122400,2026122420)]
     assert all(f.exists() for f in files)
     args.out = Path("fresh" if args.fresh else "matched") / args.mode

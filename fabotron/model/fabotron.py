@@ -13,7 +13,7 @@ W、Q、忙台数可由它算出，工步归属 / 路线 / 总台数是静态的
 训练时 ``forward(..., all_frames=True)`` 对每帧都给 logits（目标用 ``frame_targets``）；
 评估和 ``sample`` 只用最后一帧。
 
-多步推理用 KV cache（每步只算新的一帧；不偷看未来规则的完整滚动见 fabotron/rollout.py）：
+多步推理用 KV cache（每步只算新的一帧）：
 
     h, z, cache = model.prefill(x_counts, x_features)          # 真实历史，至少 context_frames − 1 帧
     for _ in range(horizon):

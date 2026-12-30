@@ -1,60 +1,19 @@
-tmp/*
-tmp
-__pycache__
-__pycache__/*
-.agents/*
-.agents
-result
-smt2020
-smt2020/*
-data
-data/*
-docs
-docs/*
-tests/*
-tests
+# Python
+__pycache__/
+.pytest_cache/
 
-research
-checkpoint_tools
-.pytest_cache
-
-# Research reports remain local, including previously tracked root reports.
-/report_*.md
-**/report.md
-/fabotron/experiments/
-
-# Generated datasets and checkpoints.
+# Data, models and results
+data/
+smt2020/
+result/
+tmp/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.fabcp
 *.pt
 *.npz
-report-*
-
-# HPC (Atlas/Vanda) upload scripts and profiling tools stay local.
-/fabotron/data_collection/hpc/
-*.pbs
-/perf_tools/
 *.zip
 
-# Local-only: optimization reports and Vanda training tools.
-/OPTIMIZATION_REPORT_*.md
-/training_tools/
-
-experiments
-.codegraph
-.claude
-
-# Non-core: notes, analysis scripts and reports stay local.
-/TODO.md
-/analysis/
-/reports/
-
-# Backups and the superseded v1 collector.
+# Backups
 *.backup
-/fabotron/data_collection/collect.py
-/fabotron/data_collection/progress.py
-/fabotron/data_collection/__main__.py
-/fabotron/data_collection/collection_plan.json
-/fabotron/data_collection/collection_plan_160.json

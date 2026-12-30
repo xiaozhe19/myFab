@@ -1,170 +1,160 @@
 # myFab
 
-**A discrete-event simulator (DES) of a semiconductor wafer fab, used to compare dispatching policies and to train Fabotron, a learned simulator that runs in batches on a GPU to speed up simulation.**
-
-The fab is built from the HVLM dataset of the public benchmark [SMT2020](https://doi.org/10.1109/TSM.2020.3001933): 1443 tools in 106 tool groups, with multi-product re-entrant routes, batching, setups, preventive maintenance (PM), breakdowns, rework and CQT (critical queue time) constraints.
-
-| Question | Approach | Result |
-|---|---|---|
-| Can the simulator be trusted? | Compared with the SMT2020 paper and the AutoSched reference reports | Mean cycle time within 2% for all four lot types; WIP −1.0%, throughput −0.04% |
-| Which dispatching rule is best? | 6 rules switched in from the same steady-state snapshot, 4 paired seeds, common random numbers | FIFO_SA cuts cycle time and WIP by 2.4%; CR reaches 99.5% on-time delivery at the cost of 3.5% longer cycle time; EDD/SPT/SRPT drive the fab out of steady state |
-| Can a learned model approximate the simulator? | Probabilistic forecasting model trained on branched simulation trajectories from 55 seeds | 6-hour WIP error is 52% of the persistence baseline; clearly beats an MLP and a generic transformer of the same parameter count |
-
-## 1. Simulator
+Simulation and intelligent dispatching for semiconductor wafer fabs. The project has three parts:
 
 ```text
-SMT2020 workbook → SQLite model database → FabModel
-                                              ↓
-          FabEngine (event queue: arrival, load, process, unload, PM, breakdown, release)
-            ↑ dispatching decisions      ↑ release triggers
-       Strategy (BaseRule)            ReleasePolicy
-                                              ↓
-              Plugins: metrics, CQT, event log, SQLite, Tokenizer
+Simulator (DES) ──training data──→ Fabotron ──training environment──→ RL dispatching
+      ↑                                                                    │
+      └───────────────────────── policy validation ────────────────────────┘
 ```
 
-- **Dispatching**: `strategy/base_rule.py` is the shared base. It sorts by "priority → setup time → `rank_key`" and handles tool reservation for Super Hot lots, setup avoidance and batching. `fifo / edd / spt / srpt / cr` only override `rank_key`; `mixed.py` supports weighted mixtures of several rules per tool group.
-- **Release**: each ReleasePolicy in `strategy/release/` declares the events it reacts to, and the engine calls it back on them, so new release policies need no engine changes.
-- **Common random numbers (CRN)**: every lot and every tool has its own random stream. Switching the dispatching rule does not change the random numbers a given entity draws, so rule comparisons are not mixed with random noise.
-- **Snapshots and branching**: the engine can save a snapshot at any time and continue from it under a different policy; the state is identical before and after the switch. Both the rule comparison and Fabotron data collection use this to avoid repeating the warm-up.
-- **Speed**: about 1.5 s per simulated day under PyPy (steady-state WIP of about 2200 lots). The two main optimizations (merged load events, an idle-group cache for dispatching) give bit-identical results.
+## 1. Fab simulator (DES)
 
-### Validation
+A discrete-event simulator written in Python. The engine depends only on the standard library. It models the HVLM fab from the public [SMT2020](https://doi.org/10.1109/TSM.2020.3001933) dataset: 1443 tools, 106 tool groups, 2 products, and routes of up to 583 steps. It supports re-entrant flow, batching, setups, rework, maintenance and breakdowns, and includes 6 dispatching rules.
 
-FIFO, warmed up for 1 year from an empty fab, statistics over the following ~1.8 years (days 425–1095), 4 seeds. Compared with Table AI-2 in the electronic appendix of the SMT2020 paper (20 replications, 1-year warm-up, 1-year statistics):
+### Results
 
-| Lot type | Paper (days) | myFab (days) | Deviation |
+After a 1-year FIFO warm-up, measured over days 425–1095 and averaged over 4 seeds:
+
+| Metric | Reference | myFab | Difference |
 |---|---:|---:|---:|
-| Regular Lot 3 | 51.21 | 51.10 | −0.2% |
-| Regular Lot 4 | 28.38 | 28.01 | −1.3% |
-| Hot Lot 3 | 31.73 | 32.26 | +1.7% |
-| Hot Lot 4 | 18.46 | 18.70 | +1.3% |
+| Regular 3 cycle time | 51.21 days | 51.10 days | −0.2% |
+| Regular 4 cycle time | 28.38 days | 28.01 days | −1.3% |
+| Average WIP | 2265 lots | 2242 lots | −1.0% |
+| Throughput | 57.21 lots/day | 57.19 lots/day | −0.04% |
 
-Against the AutoSched reference reports shipped with SMT2020: mean WIP 2242 vs 2265 lots (−1.0%), throughput 57.19 vs 57.21 lots/day.
+Cycle time references come from the SMT2020 paper. WIP and throughput references come from the AutoSched reports shipped with the dataset.
 
-Known gap: hot-lot on-time delivery is 83.7%, versus about 90% in the paper. Diagnosis shows that hot lots change setups differently in the two simulators, but how AutoSched computes its statistics cannot be verified.
+- **Speed**: one simulated day takes about 1.2–1.6 seconds in a single PyPy process (WIP of about 1900 lots).
+- **Limitations**: hot lot cycle times are within 2% of the reference, but hot lot on-time delivery is 83.7%, below the paper's roughly 90%. CQT (critical queue time) violations are recorded but do not affect dispatching.
 
-## 2. Dispatching rule comparison
+### Usage
 
-All rules share the same dispatching base and differ only in the last sorting level. FIFO_SA has the same sort key as FIFO, but computes setup time from the tool's **current** setup, so it prefers to group lots with the same setup.
+```bash
+python -m fab.run_model --strategy SMT2020
+python -m fab.run_model --strategy strategy.cr:CRRule
+```
 
-**Experiment design**: for each seed, warm up with FIFO for 365 days and save a snapshot, then switch from that snapshot to each rule and run 730 days. The first 60 days after the switch are discarded as transition; statistics cover days 425–1095. 4 seeds; within a seed, releases and all entity random numbers are identical, so comparisons are paired by seed. Code: `experiments/rule_comparison_d365_20261204/`.
+→ [Simulator design and validation](docs/simulator.md) · [Dispatching rule comparison](docs/dispatching-rules.md)
 
-The FIFO row shows absolute values; the other rows show the mean paired difference relative to FIFO. `*` means the 95% confidence interval (t distribution, 3 degrees of freedom) excludes 0.
+## 2. Fabotron: a learned simulator
 
-| Rule | Regular 3 cycle time | Regular 4 cycle time | Regular-lot on-time | Throughput | Mean WIP | CQT violations / lot | WIP trend |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| FIFO | 51.1 d | 28.0 d | 94.1% | 57.2 lots/day | 2242 | 4.27 | stable |
-| FIFO_SA | −2.4%\* | −2.5%\* | 97.7% | +0.2% | −2.4%\* | −0.5% | stable |
-| CR | +3.5%\* | +4.2%\* | 99.5%\* | +0.2% | +3.7%\* | −9.3%\* | stable |
-| EDD | +15.2%\* | +12.9%\* | 21.1%\* | −1.3%\* | +14.1%\* | −29.5%\* | +0.7 lots/day |
-| SRPT | +39.3%\* | −24.9%\* | 50.7%\* | −1.5%\* | +16.2%\* | −16.4%\* | +0.8 lots/day |
-| SPT | +49.2%\* | +27.4%\* | 4.0%\* | −2.8%\* | +40.6%\* | +0.6% | +1.3 lots/day |
+A neural network trained on DES data. Given the last 4 days of fab state and the dispatching policy of each tool group, it predicts the probability distribution of the state 6 hours later, then rolls forward step by step. It serves as the training environment for the reinforcement learning in Section 3.
 
-- **FIFO_SA**: fewer setup changes; cycle time and WIP both drop significantly, by about 2.4%, with unchanged throughput.
-- **CR**: pulls lots that are behind their due date forward, raising regular-lot on-time delivery from 94% to 99.5% with the smallest seed-to-seed variation; the cost is 3–4% higher mean cycle time and WIP.
-- **EDD / SRPT / SPT**: throughput falls below the release rate and WIP keeps rising, so there is **no steady state**, and Little's law does not hold (λW is 1–3% below L). Their cycle time and WIP therefore depend on the length of the observation window; the numbers in the table only show that they are worse, not steady-state values. SRPT shortens Regular 4 cycle time by 25% at the cost of 39% longer Regular 3 cycle time, a trade-off between product routes.
-- **Hot / Super Hot lots**: already first in the top priority level, so their cycle time changes by mostly within ±5% across rules.
+### Strengths
 
-## 3. Fabotron: a learned simulator
+**Accurate**: mean error in fab-wide WIP (about 2230 lots) for continuous rollouts on 20 test seeds:
 
-**Motivation**: a DES runs one trajectory at a time, while policy screening and reinforcement learning need a lot of trial and error. Fabotron learns "current fab state + dispatching policy of each tool group → probability distribution of the state 6 hours later", and can be rolled out frame by frame, in batches, on a GPU as an approximate simulator.
+| Model | 7 days | 30 days | 116 days |
+|---|---:|---:|---:|
+| **Fabotron** | **11.1** | **33.2** | **136.0** |
+| Transformer (same parameter count in interaction layers) | 18.0 | 80.3 | 343.5 |
+| MLP (each group sees only its own history) | 74.2 | 384.3 | 1077.4 |
+| Assume no change | 28.2 | 72.7 | 240.1 |
 
-**Input**: one frame every 6 hours, the last 16 frames. Each frame contains:
-- the number of lots in each processing stage at each of the 926 route steps;
-- for each of the 106 tool groups, the number of idle and down tools and the current dispatching policy (mixture weights over several rules).
+Of the three models, only Fabotron beats "assume no change" at every horizon.
 
-**Architecture**:
-- Tool-group level: attention across groups (fab-wide exchange within a frame) → causal temporal attention (sliding window of 8 frames).
-- Step level: each step reads from its tool group and outputs flows along the route.
-- Inference uses a KV cache, so each step only computes the new frame.
+**Fast**: rolling out 256 fabs in parallel on one A40 gives about 650 fab-days per second. A single DES process simulates less than 1 day per second.
 
-**Output**: probability distributions for all groups, trained on a joint negative log-likelihood of:
+**Limitation**: long rollouts overestimate fab-wide WIP, by about 1% at 30 days and about 5% at 116 days.
 
-- the change in idle and down tool counts of each tool group;
-- the number of lots crossing each step boundary, and the release count of each product;
-- the distribution of lots over stages within each step.
+### Architecture highlights
 
-When sampling, lots are moved according to the flows, so the total number of lots in the fab is conserved.
+**Space → Time → Step backbone**
 
-**Data**: 55 simulation seeds (30 train / 5 validation / 20 test). Each seed is warmed up for 365 days, then several 120–240-day trajectories are branched from the snapshot. Dispatching policies are generated at random in four ways (change only busy tool groups, change a random subset of groups, one fab-wide mixture, one fab-wide single rule), so the model sees a wide variety of policies.
+- **Space**: attention across the 106 tool groups captures the state of the whole fab.
+- **Time**: each tool group looks back at its own history.
+- **Step**: the model expands to 926 process steps. Each step looks at all tool groups, its upstream steps on the route, and the other steps that share its tools.
 
-### Results (test set, 20 seeds not used in training)
+**Conserving output head**
 
-Single-step (6-hour) prediction, compared with two control models with the same number of interaction parameters (about 930k), the same input encoding and the same output heads:
+- Instead of predicting WIP directly, the model predicts how many lots leave each step, then moves them along the process route.
+- Outflow can never exceed the lots already there plus those arriving, so lots never appear or vanish during a rollout.
 
-| | Fabotron | Generic spatio-temporal transformer | MLP (own group history only) | Persistence baseline |
+### Usage
+
+```bash
+# Collect training data
+python -m fabotron.data_collection.collect_branches --plan fabotron/data_collection/collection_plan_v4_modes.json --workers 4
+
+# Train (requires a GPU)
+python -m fabotron.train --collection-manifest data/result/branches_v4_modes/manifest.json --d-model 128 --heads 4 --batch-size 8 --epochs 50
+```
+
+→ [Fabotron architecture, data and evaluation](docs/fabotron.md)
+
+## 3. RL dispatching
+
+A dispatching policy is trained with PPO inside Fabotron, then validated in the DES. The policy does not pick individual lots. Every 10 days it selects 16 tool groups and sets the weights of 6 dispatching rules for each; all other groups use FIFO_SA.
+
+### Strengths
+
+Validated in the DES on 20 new seeds, with 725 days per run and the first 60 days discarded. ± is the half-width of the 95% confidence interval of the paired difference from FIFO_SA:
+
+| Policy | Average WIP (lots) | WIP change | Average cycle time (days) | On-time delivery |
 |---|---:|---:|---:|---:|
-| WIP MAE (lots/group) | **2.99** | 3.68 | 5.22 | 5.77 |
-| WIP CRPS | **1.92** | 2.36 | 3.39 | 5.77 |
-| WIP 90% interval coverage | 0.912 | 0.915 | 0.909 | — |
+| FIFO_SA | 2181.8 | — | 38.14 | 97.1% |
+| **PPO** | **2144.4** | **−37.4 ± 8.8** | **37.49** | **98.6%** |
+| PPO fixed table | 2140.2 | −41.6 ± 8.4 | 37.41 | 98.9% |
 
-Multi-step rollout (only the initial state and the policy are given; everything after that is generated by the model), bias of total fab WIP (about 2230 lots):
+- **Consistent**: WIP drops on 19 of 20 seeds, and all 5 training runs with different random seeds beat FIFO_SA.
+- **Easy to deploy**: the PPO fixed table is a rule table extracted from the trained policy. It performs on par with the full policy (no significant difference) and needs no neural network at runtime.
+- **Limitations**: WIP falls by about 1.7%. The gain comes from Product 4, while Product 3 WIP rises slightly. The policy only adjusts dispatching rule weights: it does not control lot release, and the rules do not consider downstream congestion.
 
-| Rollout days | 7 | 30 | 116 | 236 |
-|---|---:|---:|---:|---:|
-| Fabotron | +4 | +20 | +134 | +257 |
-| Generic transformer | +14 | +80 | +344 | +731 |
-| MLP | +74 | +384 | +1077 | +2148 |
+### Usage
 
-- The single-step gap comes mainly from flow prediction; the MLP is only slightly better than persistence, showing that interaction between groups is the main source of information.
-- The architectural advantage grows over long rollouts: at 236 days, Fabotron's CRPS on total WIP is about 1/3 of the transformer's.
-- All three models drift by the same mechanism: releases are essentially correct, but exits are slightly too low, and the error accumulates.
+Requires a GPU, a trained Fabotron, and the data collected in Section 2. First point the `MYFAB_CHECKPOINT` environment variable at the model file (in Windows PowerShell, use `$env:MYFAB_CHECKPOINT = "path/to/best.pt"`):
 
-## Usage
+```bash
+export MYFAB_CHECKPOINT=path/to/best.pt            # best.pt in the Fabotron training output directory
+python -m gym.fabotron_starts                      # sample starting states
+python -m rl.train data/rl/runs/my_run --v3        # train
+python -m rl.before_after data/rl/runs/my_run      # compare before and after training
+```
 
-The simulator needs NumPy and openpyxl; Fabotron training also needs PyTorch.
+Then compare PPO, FIFO_SA and rule table B in the DES. The summary script requires exactly 4 or 20 seeds:
+
+```bash
+python -m gym.warmup 2026122400 2026122401 2026122402 2026122403 --output data/rl/des_states   # one-year warm-up per seed
+python -m rl.des_eval results data/rl/des_states python --run data/rl/runs/my_run --days 725
+python -m rl.des_summary results
+```
+
+Warm-up and DES runs are slow, so PyPy is recommended: run the first command with `pypy3`, and replace the `python` argument in the second command with `pypy3`. A checkpoint can only be read by the same interpreter that created it.
+
+→ [RL method and experiments](docs/reinforcement-learning.md)
+
+## Quick start
 
 ```bash
 git clone https://github.com/xiaozhe19/myFab.git
 cd myFab
 python -m pip install -r requirements.txt
-```
 
-**1. Import the fab model** (bring your own SMT2020 HVLM workbook; time unit is minutes):
-
-```bash
+# Import the SMT2020 HVLM workbook (not included)
 python -m fab.importer --input "path/to/SMT_2020_Model_Data_-_HVLM.xlsx" --database data/model/fab_model.sqlite --end-time 86400 --release-interval 30 --warmup-time 36000
-```
 
-**2. Run a simulation**. `--strategy` accepts `SMT2020`, `FIFO`, or `module:Class`:
-
-```bash
+# Run a simulation
 python -m fab.run_model --strategy SMT2020 --order-seed 2026061700
-python -m fab.run_model --strategy strategy.cr:CRRule --order-seed 2026061700
 ```
 
-**3. Rule comparison** (warm-up, branching, paired analysis):
+→ [Full usage guide](docs/usage.md)
 
-```bash
-python -m experiments.rule_comparison_d365_20261204.run_all 24 4
-python -m experiments.rule_comparison_d365_20261204.analyze --cut 60
-```
+## Code structure
 
-**4. Collect data and train Fabotron**:
-
-```bash
-python -m fabotron.data_collection.collect_branches --plan fabotron/data_collection/collection_plan_v4_modes.json --workers 4
-python -m fabotron.train --collection-manifest data/result/branches_v4_modes/manifest.json --d-model 128 --heads 4 --batch-size 8 --epochs 50
-```
-
-The control models have their own entry point with otherwise identical arguments: `python -m fabotron.baselines.train --backbone mlp|transformer ...`.
-
-**Interpreters**: PyPy 3.12 is recommended for simulation and data collection; it is about 2× faster than CPython with bit-identical results. Use CPython 3.11+ for workbook import and training. Snapshots (pickle) can only be read by the same interpreter that wrote them.
-
-## Code layout
-
-| Path | Responsibility |
+| Path | Purpose |
 |---|---|
-| `fab/engine/` | DES events, processing, batching, downtime and release settlement |
-| `fab/model/`, `fab/importer/` | Fab model construction and SMT2020 workbook import |
-| `fab/strategy.py` | Strategy and ReleasePolicy interfaces |
-| `fab/plugins/` | Metrics, event log, SQLite and Tokenizer plugins |
+| `fab/` | Simulation engine, fab model, data import and plugins |
 | `strategy/` | Dispatching rules and release policies |
-| `experiments/` | Experiment scripts such as the rule comparison |
-| `fabotron/data_collection/` | Snapshot-branching data collection |
-| `fabotron/model/`, `fabotron/train.py` | Forecasting model and training |
-| `fabotron/baselines/` | MLP and generic transformer control models |
+| `fabotron/` | Data collection, model and training |
+| `gym/` | RL environments |
+| `rl/` | PPO training and policy evaluation |
 
-This is a learning and research project and uses no real production data. The workbook, model database, simulation results and training artifacts are not included in the repository; the numbers above come from experiments run locally and on an HPC cluster.
+## Future work
 
-Created by [xiaozhe19](https://github.com/xiaozhe19)
+1. **Post-training calibration of Fabotron**: continue training the model on states from its own rollouts to reduce autoregressive error accumulation.
+2. **Cross-fab transfer**: freeze the backbone and train pluggable embeddings and LoRA adapters for each fab, without retraining the backbone.
+3. **Better RL**: add release control and rules that consider downstream congestion, and try finer-grained decisions.
+4. **Simulator performance**: keep improving DES speed.
+
+This project is for study and research and contains no real production data. Code is released under the [MIT License](LICENSE). Author: [xiaozhe19](https://github.com/xiaozhe19)

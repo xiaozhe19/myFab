@@ -32,7 +32,9 @@ def main() -> None:
     policies = {"A": fixed_table(env, {}), "B": fixed_table(env, TABLE_B)}
     for name, file in (("before", "start.pt"), ("after", "last.pt")):
         saved = torch.load(args.run / file, map_location="cpu", weights_only=True)
-        actor = make_actor(saved["args"].get("residual", False), env, v3=saved["args"].get("v3", False)).to(env.device)
+        if saved["args"].get("residual"):  # 参数形状与 Actor 相同，不拦就会悄悄按错误的策略评估
+            raise ValueError("residual 模型的代码已归档，不能在这里评估")
+        actor = make_actor(v3=saved["args"].get("v3", False)).to(env.device)
         actor.load_state_dict(saved["actor"])
         policies[name] = actor.sampled         # 抽样版
         policies[f"{name}_best"] = actor.best  # 确定版

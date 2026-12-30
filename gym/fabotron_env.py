@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,9 @@ from fabotron.model.fabotron import Fabotron
 from gym.reward import daily_reward
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECKPOINT = ROOT / "data" / "training" / "fabotron" / "v4_h4_1x1_1662537" / "best.pt"
+# Fabotron 模型文件，可用环境变量 MYFAB_CHECKPOINT 指定
+CHECKPOINT = Path(os.environ.get("MYFAB_CHECKPOINT")
+                  or ROOT / "data" / "training" / "fabotron" / "v4_h4_1x1_1662537" / "best.pt")
 STARTS = ROOT / "data" / "rl" / "fabotron_starts.npz"
 VALIDATION_STARTS = ROOT / "data" / "rl" / "fabotron_starts_validation.npz"
 FRAMES_PER_DAY = 4

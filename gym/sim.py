@@ -9,19 +9,19 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from experiments.rule_comparison_d365_20261204 import run_one
 from fab.plugins import PluginManager
 from fabotron.data_collection.branching import StopAt, StopAtFork, load_checkpoint, reseed_branch
 from gym.kpi import DAY, KpiPlugin
 from gym.obs import ObsEncoder
+from gym.warmup import DailyRecorder, _cell
 from strategy.mixed import MixedRule
 
 FRAMES_PER_DAY = 4  # 每 6 小时一帧，与 Fabotron 的采样间隔相同
 
-# d365 存档是 `python -m ...run_one warm` 写的，pickle 里把这两个名字记在 __main__ 下。
-for _name in ("DailyRecorder", "_cell"):
-    if not hasattr(sys.modules["__main__"], _name):
-        setattr(sys.modules["__main__"], _name, getattr(run_one, _name))
+# 存档由 `python -m ...` 直接运行的脚本写出，pickle 里把这两个名字记在 __main__ 下。
+for _item in (DailyRecorder, _cell):
+    if not hasattr(sys.modules["__main__"], _item.__name__):
+        setattr(sys.modules["__main__"], _item.__name__, _item)
 
 
 class FabSim:

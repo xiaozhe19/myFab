@@ -36,18 +36,6 @@ class Actor(nn.Module):
         self.bias[:, 0] = torch.logit(gate)
         self.bias[:, 1:] = (alpha - 1).log()
 
-    def start_from(self, table: dict[str, dict[str, float]], group_ids, rules) -> None:
-        """把初始策略设在一张固定表附近：表里的组 p = 0.9、权重集中在表的值附近，其余组 p = 0.05、权重均匀。"""
-
-        gate = torch.full((len(group_ids),), 0.05)
-        alpha = torch.full((len(group_ids), RULES), 1 + math.log(2))
-        for group, by_rule in table.items():
-            g = group_ids.index(group)
-            weights = torch.tensor([float(by_rule.get(rule, 0)) for rule in rules])
-            gate[g] = 0.9
-            alpha[g] = (70 * weights / weights.sum()).clamp(min=1.02)  # 总和约 70：主要规则的权重上下波动约 0.03
-        self._set_start(gate, alpha)
-
     def outputs(self, h: torch.Tensor) -> torch.Tensor:
         """每组 7 个数：gate 的 logit + 6 个 α 的参数。"""
 
@@ -64,7 +52,7 @@ class Actor(nn.Module):
         return gate
 
     def env_action(self, gate: torch.Tensor, weights: torch.Tensor):
-        """网络的动作 -> 环境的 (gate [N,106], weights [N,106,6])。这里两者相同，见 residual.py。"""
+        """网络的动作 -> 环境的 (gate [N,106], weights [N,106,6])。这里两者相同，Fixed16Actor 不同。"""
 
         return gate, weights
 

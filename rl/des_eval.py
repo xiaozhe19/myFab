@@ -101,12 +101,14 @@ def main():
     parser.add_argument("pypy")
     parser.add_argument("--days", type=int, default=120)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--run", type=Path, default=Path("data/rl/runs/ppo_v3_2m"), help="rl.train output directory")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     model = load_model(device="cpu")
-    ckpt = torch.load("data/rl/runs/ppo_v3_2m/last.pt", map_location="cpu", weights_only=True)
-    assert ckpt["iteration"] == 65 and ckpt["args"]["v3"]
+    ckpt = torch.load(args.run / "last.pt", map_location="cpu", weights_only=True)
+    if not ckpt["args"].get("v3"):
+        raise ValueError("--run must be trained with --v3")
     actor = Fixed16Actor().eval()
     actor.load_state_dict(ckpt["actor"])
     files = sorted(args.states.glob("fifo_*_d365.pkl"))
